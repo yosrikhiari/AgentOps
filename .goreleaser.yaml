@@ -1,0 +1,57 @@
+# GoReleaser v2 config for Tower.
+# Produces raw binaries (not archives) named tower-vX.Y.Z-{os}-{arch}[.exe]
+# to match install.sh, Homebrew, and winget manifests.
+version: 2
+
+project_name: tower
+
+before:
+  hooks:
+    - go mod tidy -diff
+
+builds:
+  - id: tower
+    main: .
+    binary: tower-{{ .Tag }}-{{ .Os }}-{{ .Arch }}
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X main.version={{ .Tag }}
+      - -X main.commit={{ .FullCommit }}
+      - -X main.buildDate={{ .Date }}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    # Raw binaries, no archive wrapper, so install.sh can download+chmod+x directly.
+    no_unique_dist_dir: true
+
+archives:
+  - id: raw
+    formats: [binary]
+    name_template: "{{ .Binary }}"
+
+checksum:
+  name_template: SHA256SUMS
+  algorithm: sha256
+
+release:
+  github:
+    owner: AgentOps
+    name: tower
+  draft: false
+  prerelease: auto
+  mode: replace
+  header: |
+    ## Tower {{ .Tag }}
+
+    Single-binary LLM ops gateway. Verify with `sha256sum -c SHA256SUMS`.
+
+changelog:
+  disable: true

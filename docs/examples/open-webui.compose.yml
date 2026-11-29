@@ -1,0 +1,83 @@
+# Tower + Open WebUI (local recipe)
+#
+# Run from the repo root:
+#   docker compose -f docs/examples/open-webui.compose.yml up -d --build
+#   docker compose -f docs/examples/open-webui.compose.yml run --rm tower --migrate
+#
+# Open WebUI: http://127.0.0.1:3000
+# Tower API:  http://127.0.0.1:8080  (console + /v1/*)
+#
+# Tower requires a running Ollama on the host with at least one chat model.
+# Default models: FAST_MODEL=qwen2.5:3b-instruct, QUALITY_MODEL=qwen2.5:7b-instruct-q4_K_M.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: tower-openwebui-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tower}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tower}
+      POSTGRES_DB: ${POSTGRES_DB:-tower}
+    volumes:
+      - tower-openwebui-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-tower}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  tower:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: tower:local
+    container_name: tower-openwebui
+    environment:
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-tower}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tower}
+      POSTGRES_DB: ${POSTGRES_DB:-tower}
+      FAST_MODEL: ${FAST_MODEL:-qwen2.5:3b-instruct}
+      QUALITY_MODEL: ${QUALITY_MODEL:-qwen2.5:7b-instruct-q4_K_M}
+      # The binary defaults to 127.0.0.1; inside a container that must be
+      # reachable by Open WebUI, bind to 0.0.0.0. The published port below stays
+      # on host loopback. CONSOLE_REMOTE is safe only because of that binding.
+      ADDR: 0.0.0.0:8080
+      CONSOLE_REMOTE: "true"
+      # Local demo default: no API key required. If you set REQUIRE_API_KEY=true,
+      # create a Tower key and configure it in Open WebUI (see docs/open-webui.md).
+      REQUIRE_API_KEY: ${REQUIRE_API_KEY:-false}
+    ports:
+      - "127.0.0.1:8080:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: tower-openwebui-ui
+    environment:
+      # Point Open WebUI at Tower's OpenAI-compatible API.
+      OPENAI_API_BASE_URLS: http://tower:8080/v1
+      # When REQUIRE_API_KEY=true, set this to a real Tower key (ak_...).
+      # When REQUIRE_API_KEY=false, leave it unset/blank in the Open WebUI UI;
+      # any key value sent to Tower is validated, even when auth is optional.
+      OPENAI_API_KEYS: ${TOWER_API_KEY:-}
+      # Optional: disable Ollama direct connection if you want Tower-only models.
+      ENABLE_OLLAMA_API: "false"
+      WEBUI_AUTH: "true"
+    ports:
+      - "127.0.0.1:3000:8080"
+    volumes:
+      - tower-openwebui-data:/app/backend/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - tower
+
+volumes:
+  tower-openwebui-pgdata:
+  tower-openwebui-data:

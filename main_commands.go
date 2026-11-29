@@ -867,7 +867,7 @@ func runWorkflowRepeats(dsn, ollamaURL, model, input string, runs int) {
 // runWorkflowGrade scores a workflow's final answer on a rubric and stores it. This is
 // quality, not faithfulness: the workflow does not persist the chunks its researcher
 // retrieved, so there is no source to check the answer against.
-func runWorkflowGrade(dsn, ollamaURL, workflowID string) {
+func runWorkflowGrade(dsn, ollamaURL, workflowID, rubric string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	conn, err := pgx.Connect(ctx, dsn)
@@ -888,7 +888,15 @@ func runWorkflowGrade(dsn, ollamaURL, workflowID string) {
 	}
 	model := envOr("JUDGE_MODEL", "qwen3:8b")
 	gen := evals.NewOllamaGenerator(ollamaURL, model)
-	score, err := evals.GradeAnswer(ctx, gen, question, answer)
+	var score evals.RubricScore
+	var promptVer string
+	if rubric == "v2" {
+		score, err = evals.GradeAnswerV2(ctx, gen, question, answer)
+		promptVer = evals.RubricPromptVersionV2
+	} else {
+		score, err = evals.GradeAnswer(ctx, gen, question, answer)
+		promptVer = evals.RubricPromptVersion
+	}
 	if err != nil {
 		log.Fatalf("grade %s: %v", workflowID, err)
 	}
@@ -897,12 +905,93 @@ func runWorkflowGrade(dsn, ollamaURL, workflowID string) {
 		os.Exit(2)
 	}
 	if err := evals.SaveWorkflowGrade(ctx, pgAdapter{conn}, evals.WorkflowGrade{
-		WorkflowID: workflowID, Judge: model, Prompt: evals.RubricPromptVersion,
+		WorkflowID: workflowID, Judge: model, Prompt: promptVer,
 		Score: score.Value, Reason: score.Reason,
 	}); err != nil {
 		log.Fatalf("store grade: %v", err)
 	}
-	log.Printf("grade %s: %d/5 by %s (%s) - %s", workflowID, score.Value, model, evals.RubricPromptVersion, firstLine(score.Reason))
+	log.Printf("grade %s: %d/5 by %s (%s) - %s", workflowID, score.Value, model, promptVer, firstLine(score.Reason))
+}
+
+// runWorkflowGradeAll grades all ungraded workflows on the given rubric.
+func runWorkflowGradeAll(dsn, ollamaURL, rubric string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx,
+		`SELECT w.id, w.input,
+		        (SELECT output FROM steps WHERE workflow_id = w.id AND status = 'done' ORDER BY seq DESC LIMIT 1)
+		 FROM workflows w
+		 WHERE NOT EXISTS (SELECT 1 FROM workflow_grades g WHERE g.workflow_id = w.id)
+		   AND w.status = 'done'
+		 ORDER BY w.created_at`)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rows.Close()
+	type wf struct {
+		id     string
+		input  string
+		answer string
+	}
+	var wfs []wf
+	for rows.Next() {
+		var w wf
+		var answer *string
+		if err := rows.Scan(&w.id, &w.input, &answer); err != nil {
+			log.Fatal(err)
+		}
+		if answer != nil {
+			w.answer = *answer
+		}
+		if strings.TrimSpace(w.answer) != "" {
+			wfs = append(wfs, w)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		log.Fatal(err)
+	}
+	if len(wfs) == 0 {
+		log.Printf("no ungraded workflows with answers")
+		return
+	}
+	model := envOr("JUDGE_MODEL", "qwen3:8b")
+	gen := evals.NewOllamaGenerator(ollamaURL, model)
+	promptVer := evals.RubricPromptVersion
+	gradeFn := evals.GradeAnswer
+	if rubric == "v2" {
+		promptVer = evals.RubricPromptVersionV2
+		gradeFn = evals.GradeAnswerV2
+	}
+	passed, failed, skipped := 0, 0, 0
+	for _, w := range wfs {
+		score, err := gradeFn(ctx, gen, w.input, w.answer)
+		if err != nil {
+			log.Printf("grade %s: error: %v", w.id, err)
+			failed++
+			continue
+		}
+		if score.Value == 0 {
+			log.Printf("grade %s: UNSCORED - %s", w.id, firstLine(score.Reason))
+			skipped++
+			continue
+		}
+		if err := evals.SaveWorkflowGrade(ctx, pgAdapter{conn}, evals.WorkflowGrade{
+			WorkflowID: w.id, Judge: model, Prompt: promptVer,
+			Score: score.Value, Reason: score.Reason,
+		}); err != nil {
+			log.Printf("grade %s: store error: %v", w.id, err)
+			failed++
+			continue
+		}
+		passed++
+		log.Printf("grade %s: %d/5 - %s", w.id, score.Value, firstLine(score.Reason))
+	}
+	log.Printf("grade-all: %d graded, %d failed, %d unscored", passed, failed, skipped)
 }
 
 // execCommand runs a shell command and returns its combined output.
@@ -910,7 +999,9 @@ func execCommand(ctx context.Context, cmd string) (string, error) {
 	return runShell(ctx, cmd)
 }
 func runVerifier(ctx context.Context, verifier string) (string, error) {
-	return runShell(ctx, verifier)
+	vctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return runShell(vctx, verifier)
 }
 func runShell(ctx context.Context, cmd string) (string, error) {
 	cmd = strings.TrimSpace(cmd)
@@ -957,6 +1048,59 @@ func runWorkflowVerify(dsn, workflowID string) {
 		log.Printf("verify %s: PASS - %s", workflowID, strings.TrimSpace(out))
 	} else {
 		log.Printf("verify %s: FAIL - %v (%s)", workflowID, verr, strings.TrimSpace(out))
+		os.Exit(1)
+	}
+}
+
+func runWorkflowVerifyAll(dsn string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx, `SELECT id, verifier FROM workflows WHERE verifier <> '' ORDER BY created_at DESC`)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rows.Close()
+	type wf struct {
+		id       string
+		verifier string
+	}
+	var wfs []wf
+	for rows.Next() {
+		var w wf
+		if err := rows.Scan(&w.id, &w.verifier); err != nil {
+			log.Fatal(err)
+		}
+		wfs = append(wfs, w)
+	}
+	if err := rows.Err(); err != nil {
+		log.Fatal(err)
+	}
+	if len(wfs) == 0 {
+		log.Printf("no workflows with verifiers attached")
+		return
+	}
+	passed, failed := 0, 0
+	for _, w := range wfs {
+		out, verr := runVerifier(ctx, w.verifier)
+		verified := verr == nil
+		if _, err := conn.Exec(ctx, `UPDATE workflows SET verified=$1, verifier_output=$2, verified_at=now() WHERE id=$3`, verified, out, w.id); err != nil {
+			log.Printf("workflow %s: store verifier result: %v", w.id, err)
+		}
+		if verified {
+			passed++
+			log.Printf("verify %s: PASS - %s", w.id, strings.TrimSpace(out))
+		} else {
+			failed++
+			log.Printf("verify %s: FAIL - %v (%s)", w.id, verr, strings.TrimSpace(out))
+		}
+	}
+	log.Printf("verify-all: %d/%d passed (%.0f%%)", passed, len(wfs), 100*float64(passed)/float64(len(wfs)))
+	if failed > 0 {
 		os.Exit(1)
 	}
 }
@@ -1412,6 +1556,567 @@ func runExportRoutingData(dsn, path string) {
 		n++
 	}
 	log.Printf("exported %d route decisions to %s", n, path)
+}
+
+func runExportEvals(dsn, path string) {
+	conn, err := pgx.Connect(context.Background(), dsn)
+	if err != nil {
+		log.Fatalf("export: %v", err)
+	}
+	defer conn.Close(context.Background())
+	rows, err := conn.Query(context.Background(),
+		`SELECT r.id, r.golden_version, r.judge_model, r.score, r.status,
+		        p.question, p.faithfulness, p.precision, p.recall, p.retrieval_miss
+		 FROM eval_runs r
+		 LEFT JOIN eval_pair_scores p ON p.run_id = r.id
+		 WHERE r.status = 'complete'
+		 ORDER BY r.id, p.question`)
+	if err != nil {
+		log.Fatalf("export: %v", err)
+	}
+	defer rows.Close()
+	f, err := os.Create(path)
+	if err != nil {
+		log.Fatalf("export: %v", err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	n := 0
+	for rows.Next() {
+		var id int
+		var golden, judge, status string
+		var score float64
+		var q *string
+		var faith *float64
+		var prec, rec *float64
+		var miss *bool
+		if err := rows.Scan(&id, &golden, &judge, &score, &status, &q, &faith, &prec, &rec, &miss); err != nil {
+			log.Fatalf("export: %v", err)
+		}
+		if q == nil {
+			continue
+		}
+		entry := map[string]any{
+			"test_id":        fmt.Sprintf("eval-%d", id),
+			"golden_version": golden,
+			"judge":          judge,
+			"score":          score,
+			"question":       *q,
+			"faithfulness":   faith,
+			"precision":      prec,
+			"recall":         rec,
+			"retrieval_miss": miss,
+		}
+		if err := enc.Encode(entry); err != nil {
+			log.Fatalf("export: %v", err)
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		log.Fatalf("export: %v", err)
+	}
+	log.Printf("exported %d eval pairs to %s (Promptfoo-compatible JSONL)", n, path)
+}
+
+type promptfooOut struct {
+	ID       string   `json:"id"`
+	Question string   `json:"question"`
+	Answer   string   `json:"answer"`
+	DocIDs   []string `json:"doc_ids"`
+	Source   string   `json:"source"`
+}
+
+func runImportPromptfoo(in, out string) {
+	raw, err := os.ReadFile(in)
+	if err != nil {
+		log.Fatalf("import-promptfoo: read %s: %v", in, err)
+	}
+	tests, err := parsePromptfooTests(raw)
+	if err != nil {
+		log.Fatalf("import-promptfoo: %v", err)
+	}
+	if len(tests) == 0 {
+		log.Fatal("import-promptfoo: no tests found")
+	}
+	if err := os.MkdirAll(filepath.Dir(out), 0755); err != nil {
+		log.Fatalf("import-promptfoo: mkdir: %v", err)
+	}
+	f, err := os.Create(out)
+	if err != nil {
+		log.Fatalf("import-promptfoo: create %s: %v", out, err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	written := 0
+	for i, tc := range tests {
+		q, a, docs := promptfooCase(tc)
+		if strings.TrimSpace(q) == "" {
+			continue
+		}
+		if len(docs) == 0 {
+			docs = []string{"promptfoo"}
+		}
+		if strings.TrimSpace(a) == "" {
+			a = "Imported from promptfoo; answer not provided."
+		}
+		rec := promptfooOut{
+			ID:       fmt.Sprintf("promptfoo-%d", i+1),
+			Question: q,
+			Answer:   a,
+			DocIDs:   docs,
+			Source:   "promptfoo",
+		}
+		if err := enc.Encode(rec); err != nil {
+			log.Fatalf("import-promptfoo: write: %v", err)
+		}
+		written++
+	}
+	if written == 0 {
+		log.Fatal("import-promptfoo: no importable cases (missing question/input)")
+	}
+	log.Printf("imported %d promptfoo cases from %s → %s", written, in, out)
+}
+
+func parsePromptfooTests(raw []byte) ([]map[string]any, error) {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		y, yerr := parseSimpleYAML(string(raw))
+		if yerr != nil {
+			return nil, fmt.Errorf("parse JSON/YAML: json: %v; yaml: %v", err, yerr)
+		}
+		parsed = y
+	}
+	switch v := parsed.(type) {
+	case []any:
+		return mapsFromAnySlice(v), nil
+	case map[string]any:
+		if tests, ok := v["tests"]; ok {
+			if arr, ok := tests.([]any); ok {
+				return mapsFromAnySlice(arr), nil
+			}
+		}
+		// Some promptfoo files may use cases/scenarios; be pragmatic.
+		for _, k := range []string{"cases", "scenarios", "evals"} {
+			if tests, ok := v[k]; ok {
+				if arr, ok := tests.([]any); ok {
+					return mapsFromAnySlice(arr), nil
+				}
+			}
+		}
+		// Single object with question-like fields.
+		if _, ok := firstString(v, "question", "input", "query", "prompt"); ok {
+			return []map[string]any{v}, nil
+		}
+		if vars, ok := v["vars"].(map[string]any); ok {
+			_ = vars
+			return []map[string]any{v}, nil
+		}
+		return nil, fmt.Errorf("unsupported promptfoo format: top-level object has no tests array")
+	default:
+		return nil, fmt.Errorf("unsupported promptfoo format: %T", parsed)
+	}
+}
+
+// parseSimpleYAML parses a small YAML subset used by Promptfoo test files:
+// mappings, sequences, quoted/unquoted scalars, ints, bools, null, nested
+// indentation, and block scalars (|, >, |-, >-, |+, >+). It intentionally does
+// not support anchors, tags, merge keys, or complex keys - enough for common
+// --import-promptfoo files without adding a dependency.
+func parseSimpleYAML(s string) (any, error) {
+	raw := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	type yline struct {
+		indent int
+		text   string
+		raw    string
+	}
+	var yl []yline
+	for _, ln := range raw {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(ln) - len(strings.TrimLeft(ln, " "))
+		yl = append(yl, yline{indent: indent, text: ln[indent:], raw: ln})
+	}
+	if len(yl) == 0 {
+		return nil, fmt.Errorf("empty YAML")
+	}
+	i := 0
+	parseBlockScalar := func(parentIndent int, style string) string {
+		// Consume yl lines that belong to block scalar: indented more than parent,
+		// or blank/comment-only lines in raw source between them. We only have
+		// non-empty/non-comment yl entries, so scan raw lines using source position
+		// is harder; instead consume yl entries with indent > parentIndent.
+		var blockLines []string
+		minIndent := -1
+		for i < len(yl) && yl[i].indent > parentIndent {
+			if minIndent < 0 || yl[i].indent < minIndent {
+				minIndent = yl[i].indent
+			}
+			blockLines = append(blockLines, yl[i].raw)
+			i++
+		}
+		if minIndent < 0 {
+			minIndent = parentIndent + 2
+		}
+		// strip common indent
+		stripped := make([]string, 0, len(blockLines))
+		for _, bl := range blockLines {
+			if len(bl) >= minIndent {
+				stripped = append(stripped, bl[minIndent:])
+			} else {
+				stripped = append(stripped, strings.TrimLeft(bl, " "))
+			}
+		}
+		folded := strings.HasPrefix(style, ">")
+		chomp := "clip"
+		if strings.HasSuffix(style, "-") {
+			chomp = "strip"
+		} else if strings.HasSuffix(style, "+") {
+			chomp = "keep"
+		}
+		var b strings.Builder
+		for idx, ln := range stripped {
+			if folded {
+				if ln == "" {
+					b.WriteString("\n")
+				} else {
+					if idx > 0 && stripped[idx-1] != "" {
+						b.WriteByte(' ')
+					}
+					b.WriteString(ln)
+				}
+			} else {
+				b.WriteString(ln)
+				b.WriteString("\n")
+			}
+		}
+		out := b.String()
+		switch chomp {
+		case "strip":
+			out = strings.TrimRight(out, "\n")
+		case "clip":
+			out = strings.TrimRight(out, "\n") + "\n"
+			if folded {
+				out = strings.TrimRight(out, "\n") + "\n"
+			}
+			// single trailing newline
+			for strings.HasSuffix(out, "\n\n") {
+				out = strings.TrimSuffix(out, "\n")
+			}
+		case "keep":
+			// keep as-is
+		}
+		if folded && chomp != "keep" {
+			out = strings.TrimRight(out, "\n")
+			if chomp == "clip" {
+				out += "\n"
+			}
+		}
+		return out
+	}
+	var parseNode func(indent int) (any, error)
+	parseNode = func(indent int) (any, error) {
+		if i >= len(yl) || yl[i].indent < indent {
+			return nil, nil
+		}
+		if strings.HasPrefix(yl[i].text, "- ") || yl[i].text == "-" {
+			var arr []any
+			for i < len(yl) && yl[i].indent == indent && (strings.HasPrefix(yl[i].text, "- ") || yl[i].text == "-") {
+				itemText := strings.TrimSpace(strings.TrimPrefix(yl[i].text, "-"))
+				itemIndent := yl[i].indent
+				i++
+				if itemText == "" {
+					v, err := parseNode(indent + 2)
+					if err != nil {
+						return nil, err
+					}
+					arr = append(arr, v)
+					continue
+				}
+				if k, v, ok := splitYAMLKV(itemText); ok {
+					m := map[string]any{}
+					if v == "" {
+						nv, err := parseNode(itemIndent + 2)
+						if err != nil {
+							return nil, err
+						}
+						m[k] = nv
+					} else if isBlockScalar(v) {
+						m[k] = parseBlockScalar(itemIndent, v)
+					} else {
+						m[k] = parseYAMLScalar(v)
+					}
+					for i < len(yl) && yl[i].indent > itemIndent && !strings.HasPrefix(yl[i].text, "- ") {
+						kk, vv, ok2 := splitYAMLKV(yl[i].text)
+						if !ok2 {
+							break
+						}
+						keyIndent := yl[i].indent
+						i++
+						if vv == "" {
+							nv, err := parseNode(keyIndent + 2)
+							if err != nil {
+								return nil, err
+							}
+							m[kk] = nv
+						} else if isBlockScalar(vv) {
+							m[kk] = parseBlockScalar(keyIndent, vv)
+						} else {
+							m[kk] = parseYAMLScalar(vv)
+						}
+					}
+					arr = append(arr, m)
+					continue
+				}
+				arr = append(arr, parseYAMLScalar(itemText))
+			}
+			return arr, nil
+		}
+		m := map[string]any{}
+		for i < len(yl) && yl[i].indent == indent && !strings.HasPrefix(yl[i].text, "- ") {
+			k, v, ok := splitYAMLKV(yl[i].text)
+			if !ok {
+				return nil, fmt.Errorf("invalid YAML mapping line: %q", yl[i].text)
+			}
+			keyIndent := yl[i].indent
+			i++
+			if v == "" {
+				nv, err := parseNode(indent + 2)
+				if err != nil {
+					return nil, err
+				}
+				m[k] = nv
+			} else if isBlockScalar(v) {
+				m[k] = parseBlockScalar(keyIndent, v)
+			} else {
+				m[k] = parseYAMLScalar(v)
+			}
+		}
+		return m, nil
+	}
+	v, err := parseNode(yl[0].indent)
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func isBlockScalar(v string) bool {
+	switch v {
+	case "|", "|-", "|+", ">", ">-", ">+":
+		return true
+	default:
+		return false
+	}
+}
+
+func splitYAMLKV(s string) (string, string, bool) {
+	idx := strings.Index(s, ":")
+	if idx < 0 {
+		return "", "", false
+	}
+	k := strings.TrimSpace(s[:idx])
+	v := strings.TrimSpace(s[idx+1:])
+	// handle inline comments for unquoted scalars
+	if v != "" && !strings.HasPrefix(v, "\"") && !strings.HasPrefix(v, "'") && !strings.HasPrefix(v, "[") && !strings.HasPrefix(v, "{") {
+		if c := strings.Index(v, " #"); c >= 0 {
+			v = strings.TrimSpace(v[:c])
+		}
+	}
+	return k, v, k != ""
+}
+
+func parseYAMLScalar(v string) any {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 {
+		if (v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'') {
+			return v[1 : len(v)-1]
+		}
+	}
+	switch strings.ToLower(v) {
+	case "null", "~":
+		return nil
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	if i, err := strconv.ParseInt(v, 10, 64); err == nil {
+		return int(i)
+	}
+	if f, err := strconv.ParseFloat(v, 64); err == nil {
+		if strings.ContainsAny(v, ".eE") {
+			return f
+		}
+	}
+	// inline flow sequence [a, b]
+	if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
+		inner := strings.TrimSpace(v[1 : len(v)-1])
+		if inner == "" {
+			return []any{}
+		}
+		parts := splitFlowItems(inner)
+		arr := make([]any, 0, len(parts))
+		for _, p := range parts {
+			arr = append(arr, parseYAMLScalar(p))
+		}
+		return arr
+	}
+	return v
+}
+
+func splitFlowItems(s string) []string {
+	var parts []string
+	depth, start, inQ, q := 0, 0, byte(0), byte(0)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQ != 0 {
+			if c == inQ {
+				inQ = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inQ = c
+			_ = q
+			continue
+		}
+		if c == '[' || c == '{' {
+			depth++
+			continue
+		}
+		if c == ']' || c == '}' {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if c == ',' && depth == 0 {
+			parts = append(parts, strings.TrimSpace(s[start:i]))
+			start = i + 1
+		}
+	}
+	parts = append(parts, strings.TrimSpace(s[start:]))
+	return parts
+}
+
+func mapsFromAnySlice(arr []any) []map[string]any {
+	out := make([]map[string]any, 0, len(arr))
+	for _, item := range arr {
+		if v, ok := item.(map[string]any); ok {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func promptfooCase(tc map[string]any) (question, answer string, docIDs []string) {
+	vars, _ := tc["vars"].(map[string]any)
+	if vars == nil {
+		vars = map[string]any{}
+	}
+	// Question
+	if q, ok := firstString(vars, "question", "input", "query", "prompt"); ok {
+		question = q
+	} else if q, ok := firstString(tc, "question", "input", "query", "prompt"); ok {
+		question = q
+	}
+	// Answer
+	if a, ok := firstString(vars, "answer", "expected", "output"); ok {
+		answer = a
+	} else if a, ok := firstString(tc, "answer", "expected", "output"); ok {
+		answer = a
+	} else if a := answerFromAssert(tc["assert"]); a != "" {
+		answer = a
+	} else if a := answerFromAssert(vars["assert"]); a != "" {
+		answer = a
+	}
+	// Retrieved / context / doc_ids
+	docIDs = extractDocIDs(vars["context"])
+	if len(docIDs) == 0 {
+		docIDs = extractDocIDs(vars["retrieved"])
+	}
+	if len(docIDs) == 0 {
+		docIDs = extractDocIDs(vars["contexts"])
+	}
+	if len(docIDs) == 0 {
+		docIDs = extractDocIDs(tc["context"])
+	}
+	if len(docIDs) == 0 {
+		docIDs = extractDocIDs(tc["retrieved"])
+	}
+	if len(docIDs) == 0 {
+		docIDs = extractDocIDs(tc["doc_ids"])
+	}
+	return question, answer, docIDs
+}
+
+func firstString(m map[string]any, keys ...string) (string, bool) {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s), true
+			}
+		}
+	}
+	return "", false
+}
+
+func answerFromAssert(v any) string {
+	arr, ok := v.([]any)
+	if !ok {
+		return ""
+	}
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if s, ok := m["value"].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func extractDocIDs(v any) []string {
+	switch x := v.(type) {
+	case string:
+		if strings.TrimSpace(x) == "" {
+			return nil
+		}
+		return []string{strings.TrimSpace(x)}
+	case []any:
+		var out []string
+		for _, item := range x {
+			switch s := item.(type) {
+			case string:
+				if strings.TrimSpace(s) != "" {
+					out = append(out, strings.TrimSpace(s))
+				}
+			case map[string]any:
+				if t, ok := s["text"].(string); ok && strings.TrimSpace(t) != "" {
+					out = append(out, strings.TrimSpace(t))
+				} else if t, ok := s["content"].(string); ok && strings.TrimSpace(t) != "" {
+					out = append(out, strings.TrimSpace(t))
+				} else if t, ok := s["id"].(string); ok && strings.TrimSpace(t) != "" {
+					out = append(out, strings.TrimSpace(t))
+				}
+			}
+		}
+		return out
+	case []string:
+		var out []string
+		for _, s := range x {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func runScheduler(dsn, ollamaURL, goldenPath, goldenVersion, scoreModel, every string) {

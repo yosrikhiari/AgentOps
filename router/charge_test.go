@@ -25,10 +25,30 @@ func (b *blockingKeyStore) AddUsage(ctx context.Context, id int, tokens int64) e
 	return nil
 }
 
+func (b *blockingKeyStore) AddSpend(ctx context.Context, id int, usd float64) error {
+	return nil
+}
+
+func (b *blockingKeyStore) AllowedTools(ctx context.Context, keyID int) ([]string, error) {
+	return nil, nil
+}
+
+func (b *blockingKeyStore) SetCapture(ctx context.Context, id int, enabled bool, retentionDays int) error {
+	return nil
+}
+
+func (b *blockingKeyStore) SetMonthlyBudget(ctx context.Context, id int, usd float64) error {
+	return nil
+}
+
+func (b *blockingKeyStore) List(ctx context.Context) ([]APIKey, error) {
+	return nil, nil
+}
+
 // chargeKey enqueues off the request path; a nil key or nil store is a no-op.
 func TestChargeKeyNoopWhenNil(t *testing.T) {
 	srv := NewServer("fast", "quality", nil)
-	srv.chargeKey(nil, Usage{TotalTokens: 10})
+	srv.chargeKey(nil, Usage{TotalTokens: 10}, "")
 	if srv.ChargeDropped() != 0 {
 		t.Fatalf("expected 0 dropped, got %d", srv.ChargeDropped())
 	}
@@ -48,7 +68,7 @@ func TestChargeKeyEnqueuesAndRecordsUsage(t *testing.T) {
 	}
 	srv.Keys = ks
 
-	srv.chargeKey(&key, Usage{TotalTokens: 42})
+	srv.chargeKey(&key, Usage{TotalTokens: 42}, "test-model")
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -77,16 +97,16 @@ func TestChargeKeyDropsWhenQueueFull(t *testing.T) {
 
 	// Block the worker so the queue fills.
 	// First enqueue starts the worker, which immediately blocks in AddUsage.
-	srv.chargeKey(key, Usage{TotalTokens: 1})
+	srv.chargeKey(key, Usage{TotalTokens: 1}, "test-model")
 	// Give the worker time to pick it up and block.
 	time.Sleep(50 * time.Millisecond)
 
 	// Fill the rest of the 1024-deep queue.
 	for i := 0; i < 1024; i++ {
-		srv.chargeKey(key, Usage{TotalTokens: 1})
+		srv.chargeKey(key, Usage{TotalTokens: 1}, "test-model")
 	}
 	// One more should drop.
-	srv.chargeKey(key, Usage{TotalTokens: 1})
+	srv.chargeKey(key, Usage{TotalTokens: 1}, "test-model")
 	if srv.ChargeDropped() == 0 {
 		t.Fatal("expected a dropped update when the queue is full")
 	}

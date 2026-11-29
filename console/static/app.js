@@ -590,6 +590,8 @@
   }
 
   const modelTest = { q: '', busy: false, result: null, error: '' };
+  const budgetUI = { key: '', usd: '', busy: false, msg: '' };
+  const captureUI = { key: '', days: '', msg: '' };
 
   async function pageModels(signal, _sub, polling) {
     if (!polling) content.replaceChildren(skeleton(5));
@@ -629,6 +631,141 @@
           h('td', { class: 'tower-mono' }, Number(r.s.tokens || 0).toLocaleString())))))
       : h('div', { class: 'tower-empty' },
         'No models are registered. Set FAST_MODEL / QUALITY_MODEL, or list extra local models in OLLAMA_MODELS, then restart.');
+
+    // Spend tracking: per-key token usage and USD spend, plus the monthly cap.
+    let spendData = null;
+    try { spendData = await api('/v1/spend', null, signal); } catch (e) { /* spend unavailable */ }
+
+    // Budget form state survives a poll, like the route-test state.
+    const budgetKey = h('input', { class: 'tower-input', placeholder: 'key id', 'aria-label': 'Key id', value: budgetUI.key, inputmode: 'numeric' });
+    budgetKey.addEventListener('input', () => { budgetUI.key = budgetKey.value; });
+    const budgetUSD = h('input', { class: 'tower-input', placeholder: 'monthly cap USD (0 = unlimited)', 'aria-label': 'Monthly budget USD', value: budgetUI.usd, inputmode: 'decimal' });
+    budgetUSD.addEventListener('input', () => { budgetUI.usd = budgetUSD.value; });
+    const budgetBtn = h('button', { class: 'tower-btn secondary', type: 'button' }, budgetUI.busy ? 'Saving…' : 'Set cap');
+    budgetBtn.disabled = budgetUI.busy;
+    const budgetOut = h('div', { class: 'tower-panel-sub' }, budgetUI.msg);
+    budgetBtn.addEventListener('click', async () => {
+      const id = parseInt(budgetUI.key, 10);
+      const usd = parseFloat(budgetUI.usd);
+      if (!id || id <= 0) { budgetUI.msg = 'Enter the numeric key id from the table above.'; budgetOut.textContent = budgetUI.msg; return; }
+      if (!isFinite(usd) || usd < 0) { budgetUI.msg = 'The cap must be 0 or a positive number of dollars.'; budgetOut.textContent = budgetUI.msg; return; }
+      budgetUI.busy = true; budgetBtn.disabled = true; budgetBtn.textContent = 'Saving…';
+      try {
+        await api('/v1/spend/budget', { method: 'POST', body: JSON.stringify({ key_id: id, monthly_budget_usd: usd }) });
+        budgetUI.msg = 'Cap set: key ' + id + ' → $' + usd.toFixed(2) + '/month.';
+        toast('monthly budget updated');
+        budgetUI.busy = false;
+        route();
+      } catch (e) {
+        budgetUI.msg = 'Could not set the cap: ' + e.message;
+        budgetOut.textContent = budgetUI.msg;
+        budgetUI.busy = false; budgetBtn.disabled = false; budgetBtn.textContent = 'Set cap';
+      }
+    });
+
+    const spendBody = spendData === null
+      ? errorBox('Spend unavailable — GET /v1/spend failed. Retry after the router has started.', () => route())
+      : !spendData.keys || !spendData.keys.length
+        ? h('div', { class: 'tower-empty' },
+            'No API keys yet. Mint one with tower --create-key NAME --key-rpm 60, then send a chat with Authorization: Bearer ak_….')
+        : h('div', null,
+            h('table', { class: 'tower-table' },
+              h('thead', null, h('tr', null, ...['key', 'name', 'tokens', 'spend (USD)', 'this month', 'monthly cap', 'capture'].map(t => h('th', null, t)))),
+              h('tbody', null, spendData.keys.map(k => h('tr', null,
+                h('td', { class: 'tower-mono' }, String(k.id)),
+                h('td', null, k.name || '—'),
+                h('td', { class: 'tower-mono' }, Number(k.tokens_used || 0).toLocaleString()),
+                h('td', { class: 'tower-mono' }, '$' + Number(k.spend_usd || 0).toFixed(4)),
+                h('td', { class: 'tower-mono' }, '$' + Number(k.spend_month_usd || 0).toFixed(4)),
+                h('td', { class: 'tower-mono' }, k.monthly_budget_usd > 0 ? '$' + Number(k.monthly_budget_usd).toFixed(2) : chip('unlimited')),
+                h('td', null, k.capture_enabled ? chip('on · ' + (k.capture_retention_days || 30) + 'd') : chip('off')))))),
+            h('div', { class: 'tower-form-row tower-mt' }, budgetKey, budgetUSD, budgetBtn),
+            budgetOut);
+    const spendPanel = panel('Spend by key', 'Token usage, USD spend and the monthly cap per API key', spendBody);
+
+    // Opt-in capture: the prompt the model saw and the answer it gave, encrypted
+    // at rest. The list is decrypted by the console, which is local-only unless
+    // CONSOLE_REMOTE is set, so plaintext never leaves the operator's machine.
+    let captureData = null, captureErr = '';
+    try { captureData = await api('/v1/captures?limit=20', null, signal); }
+    catch (e) { if (e.name !== 'AbortError') captureErr = e.message; }
+    const capKey = h('input', { class: 'tower-input', placeholder: 'key id', 'aria-label': 'Capture key id', value: captureUI.key, inputmode: 'numeric' });
+    capKey.addEventListener('input', () => { captureUI.key = capKey.value; });
+    const capDays = h('input', { class: 'tower-input', placeholder: 'retention days (30)', 'aria-label': 'Capture retention days', value: captureUI.days, inputmode: 'numeric' });
+    capDays.addEventListener('input', () => { captureUI.days = capDays.value; });
+    const capOn = h('button', { class: 'tower-btn secondary', type: 'button' }, 'Enable capture');
+    const capOff = h('button', { class: 'tower-btn ghost', type: 'button' }, 'Disable');
+    const capOut = h('div', { class: 'tower-panel-sub' }, captureUI.msg);
+    async function setCapture(enabled) {
+      const id = parseInt(captureUI.key, 10);
+      const days = parseInt(captureUI.days, 10) || 30;
+      if (!id || id <= 0) { captureUI.msg = 'Enter the numeric key id from the table above.'; capOut.textContent = captureUI.msg; return; }
+      capOn.disabled = capOff.disabled = true;
+      try {
+        await api('/v1/captures/config', { method: 'POST', body: JSON.stringify({ key_id: id, enabled, retention_days: days }) });
+        captureUI.msg = enabled ? 'Capture on for key ' + id + ' (' + days + 'd).' : 'Capture off for key ' + id + '.';
+        toast(enabled ? 'capture enabled' : 'capture disabled');
+        route();
+      } catch (e) {
+        captureUI.msg = 'Could not change capture: ' + e.message;
+        capOut.textContent = captureUI.msg;
+        capOn.disabled = capOff.disabled = false;
+      }
+    }
+    capOn.addEventListener('click', () => setCapture(true));
+    capOff.addEventListener('click', () => setCapture(false));
+
+    const captureTable = captureData && captureData.captures && captureData.captures.length
+      ? h('table', { class: 'tower-table' },
+          h('thead', null, h('tr', null, ...['key', 'model', 'prompt', 'answer', 'when'].map(t => h('th', null, t)))),
+          h('tbody', null, captureData.captures.map(c => h('tr', null,
+            h('td', { class: 'tower-mono' }, String(c.key_id)),
+            h('td', null, chip(c.model || '—')),
+            h('td', { class: 'tower-mono', title: c.prompt || '' }, (c.prompt || '').slice(0, 80) + ((c.prompt || '').length > 80 ? '…' : '')),
+            h('td', { class: 'tower-mono', title: c.answer || '' }, (c.answer || '').slice(0, 80) + ((c.answer || '').length > 80 ? '…' : '')),
+            h('td', { class: 'tower-mono' }, fmt.time(c.created_at))))))
+      : captureErr
+        ? errorBox('Captures unavailable: ' + captureErr + ' (is CAPTURE_KEY set?)', () => route())
+        : h('div', { class: 'tower-empty' }, 'No captures yet. Enable capture for a key, then send a chat from that key.');
+    const capturePanel = panel('Opt-in capture',
+      'Encrypted prompt/answer pairs for keys that opted in (AES-256-GCM, per-row nonce, per-key retention)',
+      h('div', null,
+        captureTable,
+        h('div', { class: 'tower-form-row tower-mt' }, capKey, capDays, capOn, capOff),
+        capOut));
+
+    // Shadow-test auto-promotion: sample quality-tier traffic, grade fast vs
+    // quality with the same rubric, and show the evidence per task type.
+    let shadowData = null, shadowErr = '';
+    try { shadowData = await api('/v1/shadow', null, signal); }
+    catch (e) { if (e.name !== 'AbortError') shadowErr = e.message; }
+    const shadowBody = shadowErr
+      ? errorBox('Shadow evidence unavailable: ' + shadowErr, () => route())
+      : !shadowData || !shadowData.by_task_type || !shadowData.by_task_type.length
+        ? h('div', { class: 'tower-empty' },
+            shadowData && shadowData.enabled
+              ? 'No shadow samples yet. Quality-tier traffic will be sampled at ' + Math.round((shadowData.sample_rate || 0) * 100) + '% and graded in the background.'
+              : 'Shadow testing is off. Set SHADOW_SAMPLE_RATE=0.1 (10%) to sample quality-tier traffic and compare it against the fast model.')
+        : h('div', null,
+            h('table', { class: 'tower-table' },
+              h('thead', null, h('tr', null, ...['task type', 'n', 'fast mean', 'quality mean', 'delta', 'p-value', 'fast p50', 'quality p50', 'decision'].map(t => h('th', null, t)))),
+              h('tbody', null, shadowData.by_task_type.map(t => h('tr', null,
+                h('td', null, chip(t.task_type || 'unknown')),
+                h('td', { class: 'tower-mono' }, String(t.n)),
+                h('td', { class: 'tower-mono' }, Number(t.fast_mean || 0).toFixed(2)),
+                h('td', { class: 'tower-mono' }, Number(t.quality_mean || 0).toFixed(2)),
+                h('td', { class: 'tower-mono' }, (t.delta > 0 ? '+' : '') + Number(t.delta || 0).toFixed(2)),
+                h('td', { class: 'tower-mono' }, Number(t.p_value || 1).toFixed(3)),
+                h('td', { class: 'tower-mono' }, t.fast_p50_ms ? fmt.ms(t.fast_p50_ms) : '—'),
+                h('td', { class: 'tower-mono' }, t.quality_p50_ms ? fmt.ms(t.quality_p50_ms) : '—'),
+                h('td', null, t.promote ? pill('healthy', 'promote') : chip(t.reason || 'tied')))))),
+            h('div', { class: 'tower-panel-sub tower-mt' },
+              'n >= 100 and Welch p < 0.05 and fast mean >= quality mean. ' +
+              (shadowData.enabled ? 'Sampling ' + Math.round((shadowData.sample_rate || 0) * 100) + '% of quality-tier traffic. ' : 'Sampling disabled. ') +
+              (shadowData.autopromote ? 'Autopromote is on: passing task types route auto quality requests to fast.' : 'Autopromote is off (set SHADOW_AUTOPROMOTE=true to apply).')));
+    const shadowPanel = panel('Shadow auto-promotion',
+      'Background fast-model samples graded against the quality answer (no prompt/answer text stored); optional autopromote applies the decision to auto-routed requests',
+      shadowBody);
 
     const backendTable = backends.length
       ? h('table', { class: 'tower-table' },
@@ -683,6 +820,9 @@
     if (!typing) {
       content.replaceChildren(metrics,
         panel('Models', 'One row per served model; counters since process start, last hour from spans', served),
+        spendPanel,
+        capturePanel,
+        shadowPanel,
         h('div', { class: 'tower-note' }, chip('cloud'), ' Cloud tiers are fallback only and are never used for sensitive prompts.'),
         h('div', { class: 'tower-grid-2' },
           panel('Backends', 'Probed every 15 s', backendTable),
@@ -878,9 +1018,13 @@
     return h('div', null, head,
       h('div', { class: 'tower-trace-panes' },
         h('div', { class: 'tower-trace-pane' },
-          h('h4', { class: 'tower-sub-h' }, 'Timeline'),
+          h('div', { class: 'tower-form-row', style: 'margin-bottom:8px;justify-content:space-between' },
+            h('h4', { class: 'tower-sub-h', style: 'margin:0' }, 'Timeline'),
+            h('div', { class: 'tower-seg', role: 'group', 'aria-label': 'View' },
+              h('button', { class: 'on', 'aria-pressed': 'true', onclick: (e) => { e.currentTarget.classList.add('on'); e.currentTarget.nextElementSibling.classList.remove('on'); timelineHost.replaceChildren(waterfallView()); } }, 'Waterfall'),
+              h('button', { 'aria-pressed': 'false', onclick: (e) => { e.currentTarget.classList.add('on'); e.currentTarget.previousElementSibling.classList.remove('on'); timelineHost.replaceChildren(flameGraphView()); } }, 'Flame'))),
           h('div', { class: 'tower-panel-sub', style: 'margin:-4px 0 8px' }, 'Outlined bars are the critical path. Click a row to open its span.'),
-          ruler, wf),
+          timelineHost),
         h('div', { class: 'tower-trace-pane' },
           h('h4', { class: 'tower-sub-h' }, 'Spans'), h('div', { class: 'tower-trace' }, ...steps))),
       gen && gen.attrs.fallback_from ? h('div', { class: 'tower-note' }, 'Fallback: ' + gen.attrs.fallback_from.join(', ') + ' failed → served by ' + gen.attrs.model) : null);

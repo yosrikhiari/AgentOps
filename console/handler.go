@@ -83,6 +83,11 @@ func New(deps Deps) *Handler {
 	h.mux.HandleFunc("GET /v1/benchmarks", h.benchmarks)
 	h.mux.HandleFunc("GET /v1/activity", h.activity)
 	h.mux.HandleFunc("GET /v1/evals/status", h.evalStatus)
+	h.mux.HandleFunc("GET /v1/spend", h.spend)
+	h.mux.HandleFunc("POST /v1/spend/budget", h.spendBudget)
+	h.mux.HandleFunc("GET /v1/captures", h.captures)
+	h.mux.HandleFunc("POST /v1/captures/config", h.captureConfig)
+	h.mux.HandleFunc("GET /v1/shadow", h.shadow)
 	h.mux.HandleFunc("POST /v1/evals/run", h.evalRun)
 	h.mux.HandleFunc("POST /v1/evals/cancel", h.evalCancelRun)
 	h.mux.HandleFunc("GET /v1/workflows", h.workflows)
@@ -103,7 +108,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.Serv
 // next to the router's own /v1 endpoints.
 func (h *Handler) Routes() []string {
 	return []string{"GET /{$}", "GET /favicon.ico", "GET /static/", "GET /v1/overview", "GET /v1/metrics/series", "GET /v1/requests", "GET /v1/evals/runs", "GET /v1/benchmarks", "GET /v1/activity",
-		"GET /v1/evals/status", "POST /v1/evals/run", "POST /v1/evals/cancel", "GET /v1/workflows", "POST /v1/workflows", "POST /v1/workflows/{id}/resume",
+		"GET /v1/evals/status", "POST /v1/evals/run", "POST /v1/evals/cancel", "GET /v1/spend", "POST /v1/spend/budget",
+		"GET /v1/captures", "POST /v1/captures/config", "GET /v1/shadow", "GET /v1/workflows", "POST /v1/workflows", "POST /v1/workflows/{id}/resume",
 		"GET /v1/gpu",
 		"GET /v1/conversations", "POST /v1/conversations", "GET /v1/conversations/{id}/messages",
 		"POST /v1/conversations/{id}/messages", "DELETE /v1/conversations/{id}"}
@@ -322,6 +328,178 @@ func (h *Handler) gpu(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (h *Handler) spend(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Router == nil || h.deps.Router.Keys == nil {
+		writeErr(w, http.StatusNotImplemented, "not_configured", "key store not configured")
+		return
+	}
+	keys, err := h.deps.Router.Keys.List(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "store_unavailable", "key store unavailable")
+		return
+	}
+	type keySpend struct {
+		ID                   int     `json:"id"`
+		Name                 string  `json:"name"`
+		Tokens               int64   `json:"tokens_used"`
+		SpendUSD             float64 `json:"spend_usd"`
+		MonthlyBudgetUSD     float64 `json:"monthly_budget_usd"`
+		SpendMonthUSD        float64 `json:"spend_month_usd"`
+		CaptureEnabled       bool    `json:"capture_enabled"`
+		CaptureRetentionDays int     `json:"capture_retention_days"`
+	}
+	out := make([]keySpend, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, keySpend{
+			ID: k.ID, Name: k.Name, Tokens: k.TokensUsed, SpendUSD: k.SpendUSD,
+			MonthlyBudgetUSD: k.MonthlyBudgetUSD, SpendMonthUSD: k.SpendMonthUSD,
+			CaptureEnabled: k.CaptureEnabled, CaptureRetentionDays: k.CaptureRetentionDays,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": out})
+}
+
+// spendBudget sets a key's monthly USD cap (0 = unlimited).
+func (h *Handler) spendBudget(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Router == nil || h.deps.Router.Keys == nil {
+		writeErr(w, http.StatusNotImplemented, "not_configured", "key store not configured")
+		return
+	}
+	var body struct {
+		KeyID     int     `json:"key_id"`
+		BudgetUSD float64 `json:"monthly_budget_usd"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	if body.KeyID <= 0 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "key_id is required")
+		return
+	}
+	if body.BudgetUSD < 0 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "monthly_budget_usd must be >= 0")
+		return
+	}
+	if err := h.deps.Router.Keys.SetMonthlyBudget(r.Context(), body.KeyID, body.BudgetUSD); err != nil {
+		if errors.Is(err, router.ErrKeyNotFound) {
+			writeErr(w, http.StatusNotFound, "not_found", "api key not found")
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "store_unavailable", "key store unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"key_id": body.KeyID, "monthly_budget_usd": body.BudgetUSD})
+}
+
+// captures lists decrypted opt-in captures. It is served by the console, which
+// is local-only unless CONSOLE_REMOTE is set, so prompt text never leaves the
+// operator's own machine by default.
+func (h *Handler) captures(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Router == nil || h.deps.Router.Captures == nil {
+		writeErr(w, http.StatusNotImplemented, "not_configured", "capture store not configured")
+		return
+	}
+	keyID, _ := strconv.Atoi(r.URL.Query().Get("key_id"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	list, err := h.deps.Router.Captures.List(ctx, keyID, limit)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "capture_unavailable", "captures unavailable (is CAPTURE_KEY set?)")
+		return
+	}
+	if list == nil {
+		list = []router.Capture{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"captures": list})
+}
+
+// captureConfig toggles opt-in capture and its retention for one key.
+func (h *Handler) captureConfig(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Router == nil || h.deps.Router.Keys == nil {
+		writeErr(w, http.StatusNotImplemented, "not_configured", "key store not configured")
+		return
+	}
+	var body struct {
+		KeyID         int  `json:"key_id"`
+		Enabled       bool `json:"enabled"`
+		RetentionDays int  `json:"retention_days"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	if body.KeyID <= 0 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "key_id is required")
+		return
+	}
+	if body.RetentionDays <= 0 {
+		body.RetentionDays = 30
+	}
+	if body.RetentionDays > 3650 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "retention_days must be <= 3650")
+		return
+	}
+	if err := h.deps.Router.Keys.SetCapture(r.Context(), body.KeyID, body.Enabled, body.RetentionDays); err != nil {
+		if errors.Is(err, router.ErrKeyNotFound) {
+			writeErr(w, http.StatusNotFound, "not_found", "api key not found")
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "store_unavailable", "key store unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"key_id": body.KeyID, "capture_enabled": body.Enabled, "retention_days": body.RetentionDays,
+	})
+}
+
+func (h *Handler) shadow(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Router == nil || h.deps.Router.ShadowStore == nil {
+		writeJSON(w, http.StatusOK, router.ShadowPromotionSummary{
+			Enabled:     h.deps.Router != nil && h.deps.Router.ShadowRate > 0,
+			Autopromote: h.deps.Router != nil && h.deps.Router.ShadowAutopromote,
+			SampleRate: func() float64 {
+				if h.deps.Router == nil {
+					return 0
+				}
+				return h.deps.Router.ShadowRate
+			}(),
+			ByTaskType: []router.ShadowTaskStat{},
+			Recent:     []router.ShadowResult{},
+		})
+		return
+	}
+	byType, err := h.deps.Router.ShadowStore.ShadowByTaskType(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "shadow_unavailable", "shadow store unavailable")
+		return
+	}
+	recent, err := h.deps.Router.ShadowStore.ListShadow(r.Context(), 20)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "shadow_unavailable", "shadow store unavailable")
+		return
+	}
+	if byType == nil {
+		byType = []router.ShadowTaskStat{}
+	}
+	if recent == nil {
+		recent = []router.ShadowResult{}
+	}
+	total := 0
+	for _, t := range byType {
+		total += t.N
+	}
+	writeJSON(w, http.StatusOK, router.ShadowPromotionSummary{
+		Enabled:     h.deps.Router.ShadowRate > 0,
+		Autopromote: h.deps.Router.ShadowAutopromote,
+		SampleRate:  h.deps.Router.ShadowRate,
+		Total:       total,
+		ByTaskType:  byType,
+		Recent:      recent,
+	})
+}
+
 func (h *Handler) evalStatus(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	st := h.evalLast
@@ -371,6 +549,15 @@ func (h *Handler) evalRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "eval_running", "an eval run is already in progress")
 		return
 	}
+	// Multi-replica: acquire a DB advisory lock to prevent concurrent eval runs.
+	if h.deps.Store != nil {
+		acquired, err := h.deps.Store.TryEvalLock(r.Context())
+		if err == nil && !acquired {
+			h.mu.Unlock()
+			writeErr(w, http.StatusConflict, "eval_running", "an eval run is already in progress on another replica")
+			return
+		}
+	}
 	h.evalBusy = true
 	h.evalLast = evalStatus{Running: true, StartedAt: time.Now(), Golden: body.Golden}
 	h.mu.Unlock()
@@ -383,6 +570,9 @@ func (h *Handler) evalRun(w http.ResponseWriter, r *http.Request) {
 		err := h.deps.RunEval(ctx, golden)
 		h.mu.Lock()
 		h.evalBusy = false
+		if h.deps.Store != nil {
+			h.deps.Store.ReleaseEvalLock(ctx)
+		}
 		h.evalCancel = nil
 		h.evalLast.Running = false
 		h.evalLast.FinishedAt = time.Now()

@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -235,9 +236,16 @@ func main() {
 	trajectoryID := flag.String("trajectory", "", "print trajectory metrics (steps, attempts, retries, clean) for WORKFLOW_ID and exit")
 	workflowRepeats := flag.Int("workflow-repeats", 0, "run the toy workflow N times on --tracker-input and print pass^k reliability, then exit")
 	workflowGrade := flag.String("workflow-grade", "", "grade WORKFLOW_ID's final answer on a 1-5 rubric, store it, and exit")
+	workflowGradeRubric := flag.String("workflow-grade-rubric", "v1", "rubric variant for --workflow-grade: v1 (single dimension) or v2 (multi-dimensional: accuracy, completeness, clarity)")
+	workflowGradeAll := flag.Bool("workflow-grade-all", false, "grade all ungraded workflows on the given rubric and exit")
 	workflowVerify := flag.String("workflow-verify", "", "run the verifier (if any) for WORKFLOW_ID, store the result, and exit")
+	workflowVerifyAll := flag.Bool("workflow-verify-all", false, "run verifiers for all workflows with a verifier attached, report pass/fail rate, and exit")
 	exportRouting := flag.String("export-routing-data", "", "write route_decisions as JSONL to PATH and exit")
+	exportEvals := flag.String("export-evals", "", "write eval_runs as Promptfoo-compatible JSONL to PATH and exit")
+	importPromptfoo := flag.String("import-promptfoo", "", "import Promptfoo test file (JSON/YAML) into evals/golden/<name>.jsonl")
+	importPromptfooOut := flag.String("import-promptfoo-out", "evals/golden/promptfoo_import.jsonl", "output path for --import-promptfoo")
 	judgePrompt := flag.String("judge-prompt", "v2", "prompt variant for --judge-audit: v2 (justification then verdict) or v3 (verdict first, then evidence)")
+	generateCaptureKey := flag.Bool("generate-capture-key", false, "print a new CAPTURE_KEY (base64 32-byte AES-256 key) and exit")
 	advise := flag.Bool("advise", false, "print the static model advisor report (Track K) and exit")
 	showVersion := flag.Bool("version", false, "print version, commit and build date, then exit")
 	versionJSON := flag.Bool("version-json", false, "print the build info as one line of JSON and exit")
@@ -363,19 +371,43 @@ func main() {
 		return
 	}
 	if *workflowGrade != "" {
-		runWorkflowGrade(dsn, cfg.OllamaURL, *workflowGrade)
+		runWorkflowGrade(dsn, cfg.OllamaURL, *workflowGrade, *workflowGradeRubric)
+		return
+	}
+	if *workflowGradeAll {
+		runWorkflowGradeAll(dsn, cfg.OllamaURL, *workflowGradeRubric)
 		return
 	}
 	if *workflowVerify != "" {
 		runWorkflowVerify(dsn, *workflowVerify)
 		return
 	}
+	if *workflowVerifyAll {
+		runWorkflowVerifyAll(dsn)
+		return
+	}
 	if *exportRouting != "" {
 		runExportRoutingData(dsn, *exportRouting)
 		return
 	}
+	if *exportEvals != "" {
+		runExportEvals(dsn, *exportEvals)
+		return
+	}
+	if *importPromptfoo != "" {
+		runImportPromptfoo(*importPromptfoo, *importPromptfooOut)
+		os.Exit(0)
+	}
 	if *advise {
 		runAdvise(cfg)
+		return
+	}
+	if *generateCaptureKey {
+		key, err := router.GenerateCaptureKey()
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(key)
 		return
 	}
 	pool, err := pgxpool.New(context.Background(), dsn)
@@ -400,6 +432,36 @@ func main() {
 		log.Printf("otlp export: spans also go to %s (dual-named gen_ai.*, prompts never exported)", endpoint)
 	}
 	srv.Keys = router.SQLKeyStore{Exec: pgAdapter{pool}, Query: routerAdapter{pgAdapter{pool}}}
+	// Opt-in capture is only usable when an encryption key is configured; the
+	// store refuses to save without it, and this log line tells the operator why
+	// a key with capture_enabled is not producing rows.
+	srv.Captures = router.SQLCaptureStore{Exec: pgAdapter{pool}, Query: routerAdapter{pgAdapter{pool}}}
+	if strings.TrimSpace(os.Getenv("CAPTURE_KEY")) == "" {
+		log.Printf("capture: CAPTURE_KEY unset; capture_enabled keys will not store prompts")
+	}
+	// Shadow-test auto-promotion: sample quality-tier traffic, grade fast vs
+	// quality with the same rubric, and store the evidence per task type. Opt-in
+	// by rate; disabled by default because it adds judge calls.
+	srv.ShadowStore = router.SQLShadowStore{Exec: pgAdapter{pool}, Query: routerAdapter{pgAdapter{pool}}}
+	if v := strings.TrimSpace(os.Getenv("SHADOW_SAMPLE_RATE")); v != "" {
+		if r, err := strconv.ParseFloat(v, 64); err == nil && r > 0 {
+			if r > 1 {
+				r = 1
+			}
+			srv.ShadowRate = r
+			judgeModel := strings.TrimSpace(os.Getenv("SHADOW_JUDGE_MODEL"))
+			if judgeModel == "" {
+				judgeModel = cfg.FastModel
+			}
+			judgeURL := strings.TrimSpace(os.Getenv("SHADOW_JUDGE_URL"))
+			if judgeURL == "" {
+				judgeURL = cfg.OllamaURL
+			}
+			srv.ShadowCompleter = evals.NewOllamaGenerator(judgeURL, judgeModel)
+			srv.ShadowAutopromote = strings.EqualFold(os.Getenv("SHADOW_AUTOPROMOTE"), "true")
+			log.Printf("shadow: sampling %.0f%% of quality-tier traffic (judge=%s @ %s, autopromote=%v)", r*100, judgeModel, judgeURL, srv.ShadowAutopromote)
+		}
+	}
 	srv.RequireKey = strings.EqualFold(os.Getenv("REQUIRE_API_KEY"), "true")
 	srv.Prober = router.NewHealthProber(srv.Metrics, backends...)
 	// Track J: the gateway never advertises an unpulled model. Presence is
@@ -425,7 +487,10 @@ func main() {
 		gpuStore,
 	)
 	go gpuProber.Run(probeCtx, gpuPollInterval())
-	srv.Metrics.Extra = gpuProber.Expose
+	srv.Metrics.Extra = func() string {
+		gpu := gpuProber.Expose()
+		return gpu + fmt.Sprintf("router_sensitive_blocked_total %d\n", router.BlockedCount())
+	}
 	// Retention: samples beyond GPU_HISTORY_KEEP are dropped at boot. Bounded so
 	// an unreachable database delays startup by seconds, not by the TCP timeout.
 	func() {
@@ -497,6 +562,23 @@ func main() {
 	mcpSrv.DriftLookup = func() (any, error) {
 		return queryDrift(pool, *driftGolden, evalThreshold())
 	}
+	// MCP tool description pinning: verify built-in tool descriptions haven't
+	// been tampered with. Compute pins and save for provenance if no pins file.
+	pinsFile := "mcp-pins.json"
+	if pins, err := mcp.LoadToolPins(pinsFile); err == nil {
+		if err := mcp.VerifyToolPins(mcpSrv, pins); err != nil {
+			log.Printf("MCP tool pinning: %v (continuing)", err)
+		} else {
+			log.Printf("MCP tool pinning: verified (%d tools)", len(pins))
+		}
+	} else {
+		pins := mcp.ComputeToolPins(mcpSrv)
+		if err := mcp.SaveToolPins(pinsFile, pins); err != nil {
+			log.Printf("MCP tool pinning: could not save pins: %v", err)
+		} else {
+			log.Printf("MCP tool pinning: saved %d pins to %s", len(pins), pinsFile)
+		}
+	}
 	if *mcpMode {
 		log.Printf("tower mcp stdio fast=%s quality=%s", cfg.FastModel, cfg.QualityModel)
 		if err := mcpSrv.Run(os.Stdin, os.Stdout); err != nil {
@@ -565,8 +647,16 @@ func main() {
 			return id, nil
 		},
 		ResumeWork: func(ctx context.Context, id string) error {
+			// Multi-replica: claim the workflow with FOR UPDATE SKIP LOCKED so
+			// only one replica resumes it. If the lock is held, return busy.
 			var status string
-			if err := pool.QueryRow(ctx, `SELECT status FROM workflows WHERE id = $1`, id).Scan(&status); err != nil {
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback(ctx)
+			err = tx.QueryRow(ctx, `SELECT status FROM workflows WHERE id = $1 FOR UPDATE SKIP LOCKED`, id).Scan(&status)
+			if err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					return console.ErrNotFound
 				}
@@ -574,6 +664,12 @@ func main() {
 			}
 			if status == tracker.StatusDone {
 				return fmt.Errorf("workflow %s is already done", id)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE workflows SET status = 'running' WHERE id = $1`, id); err != nil {
+				return err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return err
 			}
 			auditNote(audit.WorkflowResumed(id))
 			runWorkflow(id, "", "")
@@ -648,10 +744,37 @@ func main() {
 		if !ok {
 			return
 		}
+		// Per-key tool allow-list: if the key has an allow-list, only those tools
+		// may be called.
+		var allowedTools []string
+		if srv.Keys != nil {
+			allowedTools, _ = srv.Keys.AllowedTools(r.Context(), key.ID)
+		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 		if err != nil {
 			mcpErr(http.StatusBadRequest, "bad_request", "unreadable body")
 			return
+		}
+		// Parse the tool name from the body to check the allow-list.
+		var preq struct {
+			Method string `json:"method"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal(body, &preq)
+		if preq.Method == "tools/call" && len(allowedTools) > 0 {
+			allowed := false
+			for _, t := range allowedTools {
+				if t == preq.Params.Name {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				mcpErr(http.StatusForbidden, "tool_not_allowed", fmt.Sprintf("tool %q not in key's allow-list", preq.Params.Name))
+				return
+			}
 		}
 		raw, status, tokens := mcpSrv.HandleOneHTTPUsage(body, r.Header.Get("MCP-Protocol-Version"))
 		// A tool that called a model is charged like a chat call; leaving it out
@@ -672,6 +795,27 @@ func main() {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(otlpExp.Status())
 		})
+	}
+	// Captures expire; purge on boot and hourly so retention is enforced even
+	// when no request is served.
+	if strings.TrimSpace(os.Getenv("CAPTURE_KEY")) != "" {
+		go func() {
+			purge := func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if n, err := srv.Captures.PurgeExpired(ctx); err != nil {
+					log.Printf("capture purge: %v", err)
+				} else if n > 0 {
+					log.Printf("capture purge: removed %d expired rows", n)
+				}
+			}
+			purge()
+			t := time.NewTicker(time.Hour)
+			defer t.Stop()
+			for range t.C {
+				purge()
+			}
+		}()
 	}
 	mux.Handle("/", srv)
 	// ReadTimeout closes a slow-trickled body; WriteTimeout is the model budget

@@ -19,7 +19,54 @@ type APIKey struct {
 	RPM          int   // requests per minute, 0 = unlimited
 	BudgetTokens int64 // lifetime token budget, 0 = unlimited
 	TokensUsed   int64
+	SpendUSD     float64 // cumulative spend in USD
 	Disabled     bool
+	AllowedTools []string   // empty = all tools allowed
+	DataPolicy   DataPolicy // local_only or cloud_ok
+
+	// Opt-in capture: when enabled, the prompt and answer are encrypted at
+	// rest and kept for CaptureRetentionDays (default 30). Off by default.
+	CaptureEnabled       bool
+	CaptureRetentionDays int
+
+	// Monthly spend budget in USD (0 = unlimited). SpendMonthUSD counts the
+	// current calendar month; AddSpend rolls it over when the month changes.
+	MonthlyBudgetUSD float64
+	SpendMonthUSD    float64
+	SpendMonth       string
+}
+
+// ModelPrice is the per-1k-token price for a model.
+type ModelPrice struct {
+	Model         string
+	PricePer1kIn  float64
+	PricePer1kOut float64
+	Currency      string
+}
+
+// DefaultPrices returns built-in price estimates (Ollama = $0, cloud = provider rate).
+func DefaultPrices() map[string]ModelPrice {
+	return map[string]ModelPrice{
+		"qwen2.5:3b-instruct":        {Model: "qwen2.5:3b-instruct", PricePer1kIn: 0, PricePer1kOut: 0, Currency: "USD"},
+		"qwen2.5:7b-instruct-q4_K_M": {Model: "qwen2.5:7b-instruct-q4_K_M", PricePer1kIn: 0, PricePer1kOut: 0, Currency: "USD"},
+		"openai/gpt-oss-20b":         {Model: "openai/gpt-oss-20b", PricePer1kIn: 0.0001, PricePer1kOut: 0.0002, Currency: "USD"},
+		"llama-3.1-8b-instant":       {Model: "llama-3.1-8b-instant", PricePer1kIn: 0.00005, PricePer1kOut: 0.00008, Currency: "USD"},
+	}
+}
+
+// PriceFor returns the price for a model, falling back to free (Ollama default).
+func PriceFor(model string, prices map[string]ModelPrice) ModelPrice {
+	if p, ok := prices[model]; ok {
+		return p
+	}
+	// Default: free (local model)
+	return ModelPrice{Model: model, PricePer1kIn: 0, PricePer1kOut: 0, Currency: "USD"}
+}
+
+// SpendFor computes the USD cost of a request.
+func SpendFor(model string, promptTokens, completionTokens int, prices map[string]ModelPrice) float64 {
+	p := PriceFor(model, prices)
+	return (float64(promptTokens)/1000.0)*p.PricePer1kIn + (float64(completionTokens)/1000.0)*p.PricePer1kOut
 }
 
 var (
@@ -34,6 +81,16 @@ type KeyStore interface {
 	Lookup(ctx context.Context, keyHash string) (APIKey, error)
 	// AddUsage adds tokens to the key's lifetime counter.
 	AddUsage(ctx context.Context, id int, tokens int64) error
+	// AddSpend adds USD spend to the key's lifetime counter.
+	AddSpend(ctx context.Context, id int, usd float64) error
+	// AllowedTools returns the list of tools this key may call (empty = all).
+	AllowedTools(ctx context.Context, keyID int) ([]string, error)
+	// SetCapture toggles opt-in capture and its retention window for a key.
+	SetCapture(ctx context.Context, id int, enabled bool, retentionDays int) error
+	// SetMonthlyBudget sets the monthly USD cap (0 = unlimited).
+	SetMonthlyBudget(ctx context.Context, id int, usd float64) error
+	// List returns all keys with their spend (for the console).
+	List(ctx context.Context) ([]APIKey, error)
 }
 
 // NewSecret returns a fresh secret ("ak_" + 32 hex chars) and its hash.
@@ -64,7 +121,7 @@ func (m *MemKeyStore) Create(name string, rpm int, budget int64) string {
 	defer m.mu.Unlock()
 	secret, hash := NewSecret()
 	m.next++
-	m.keys[hash] = &APIKey{ID: m.next, Name: name, RPM: rpm, BudgetTokens: budget}
+	m.keys[hash] = &APIKey{ID: m.next, Name: name, RPM: rpm, BudgetTokens: budget, CaptureRetentionDays: 30}
 	return secret
 }
 
@@ -98,6 +155,72 @@ func (m *MemKeyStore) AddUsage(ctx context.Context, id int, tokens int64) error 
 	return ErrKeyNotFound
 }
 
+func (m *MemKeyStore) AddSpend(ctx context.Context, id int, usd float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	month := time.Now().Format("2006-01")
+	for _, k := range m.keys {
+		if k.ID == id {
+			if k.SpendMonth != month {
+				k.SpendMonth = month
+				k.SpendMonthUSD = 0
+			}
+			k.SpendUSD += usd
+			k.SpendMonthUSD += usd
+			return nil
+		}
+	}
+	return ErrKeyNotFound
+}
+
+func (m *MemKeyStore) SetCapture(ctx context.Context, id int, enabled bool, retentionDays int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.keys {
+		if k.ID == id {
+			k.CaptureEnabled = enabled
+			if retentionDays > 0 {
+				k.CaptureRetentionDays = retentionDays
+			}
+			return nil
+		}
+	}
+	return ErrKeyNotFound
+}
+
+func (m *MemKeyStore) SetMonthlyBudget(ctx context.Context, id int, usd float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.keys {
+		if k.ID == id {
+			k.MonthlyBudgetUSD = usd
+			return nil
+		}
+	}
+	return ErrKeyNotFound
+}
+
+func (m *MemKeyStore) AllowedTools(ctx context.Context, keyID int) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.keys {
+		if k.ID == keyID {
+			return k.AllowedTools, nil
+		}
+	}
+	return nil, ErrKeyNotFound
+}
+
+func (m *MemKeyStore) List(ctx context.Context) ([]APIKey, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []APIKey
+	for _, k := range m.keys {
+		out = append(out, *k)
+	}
+	return out, nil
+}
+
 // SQLKeyStore reads api_keys through the same tiny interfaces the other packages use.
 type SQLKeyStore struct {
 	Exec  Execer
@@ -121,7 +244,9 @@ type Queryer interface {
 
 func (s SQLKeyStore) Lookup(ctx context.Context, keyHash string) (APIKey, error) {
 	rows, err := s.Query.Query(ctx,
-		`SELECT id, name, rpm, budget_tokens, tokens_used, disabled FROM api_keys WHERE key_hash = $1`, keyHash)
+		`SELECT id, name, rpm, budget_tokens, tokens_used, disabled, spend_usd, data_policy,
+		        capture_enabled, capture_retention_days, monthly_budget_usd, spend_month_usd, spend_month
+		 FROM api_keys WHERE key_hash = $1`, keyHash)
 	if err != nil {
 		return APIKey{}, err
 	}
@@ -130,7 +255,8 @@ func (s SQLKeyStore) Lookup(ctx context.Context, keyHash string) (APIKey, error)
 		return APIKey{}, ErrKeyNotFound
 	}
 	var k APIKey
-	if err := rows.Scan(&k.ID, &k.Name, &k.RPM, &k.BudgetTokens, &k.TokensUsed, &k.Disabled); err != nil {
+	if err := rows.Scan(&k.ID, &k.Name, &k.RPM, &k.BudgetTokens, &k.TokensUsed, &k.Disabled, &k.SpendUSD, &k.DataPolicy,
+		&k.CaptureEnabled, &k.CaptureRetentionDays, &k.MonthlyBudgetUSD, &k.SpendMonthUSD, &k.SpendMonth); err != nil {
 		return APIKey{}, err
 	}
 	return k, rows.Err()
@@ -139,6 +265,66 @@ func (s SQLKeyStore) Lookup(ctx context.Context, keyHash string) (APIKey, error)
 func (s SQLKeyStore) AddUsage(ctx context.Context, id int, tokens int64) error {
 	_, err := s.Exec.Exec(ctx, `UPDATE api_keys SET tokens_used = tokens_used + $2 WHERE id = $1`, id, tokens)
 	return err
+}
+
+func (s SQLKeyStore) AddSpend(ctx context.Context, id int, usd float64) error {
+	_, err := s.Exec.Exec(ctx, `UPDATE api_keys
+		SET spend_usd = spend_usd + $2,
+		    spend_month_usd = CASE WHEN spend_month = to_char(now(), 'YYYY-MM') THEN spend_month_usd + $2 ELSE $2 END,
+		    spend_month = to_char(now(), 'YYYY-MM')
+		WHERE id = $1`, id, usd)
+	return err
+}
+
+func (s SQLKeyStore) SetCapture(ctx context.Context, id int, enabled bool, retentionDays int) error {
+	if retentionDays <= 0 {
+		retentionDays = 30
+	}
+	_, err := s.Exec.Exec(ctx,
+		`UPDATE api_keys SET capture_enabled = $2, capture_retention_days = $3 WHERE id = $1`,
+		id, enabled, retentionDays)
+	return err
+}
+
+func (s SQLKeyStore) SetMonthlyBudget(ctx context.Context, id int, usd float64) error {
+	_, err := s.Exec.Exec(ctx, `UPDATE api_keys SET monthly_budget_usd = $2 WHERE id = $1`, id, usd)
+	return err
+}
+
+func (s SQLKeyStore) AllowedTools(ctx context.Context, keyID int) ([]string, error) {
+	rows, err := s.Query.Query(ctx, `SELECT tool FROM api_key_tools WHERE key_id = $1`, keyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tools []string
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return nil, err
+		}
+		tools = append(tools, t)
+	}
+	return tools, rows.Err()
+}
+
+func (s SQLKeyStore) List(ctx context.Context) ([]APIKey, error) {
+	rows, err := s.Query.Query(ctx, `SELECT id, name, rpm, budget_tokens, tokens_used, disabled, spend_usd, data_policy,
+		capture_enabled, capture_retention_days, monthly_budget_usd, spend_month_usd, spend_month FROM api_keys`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []APIKey
+	for rows.Next() {
+		var k APIKey
+		if err := rows.Scan(&k.ID, &k.Name, &k.RPM, &k.BudgetTokens, &k.TokensUsed, &k.Disabled, &k.SpendUSD, &k.DataPolicy,
+			&k.CaptureEnabled, &k.CaptureRetentionDays, &k.MonthlyBudgetUSD, &k.SpendMonthUSD, &k.SpendMonth); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
 }
 
 // Create inserts a new key and returns the secret (printed once by --create-key).

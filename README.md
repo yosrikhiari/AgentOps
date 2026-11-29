@@ -103,10 +103,17 @@ Every mode is a flag on the same binary (`go run . --help`):
 | `--trace <id>` | print redacted spans for a chat or workflow |
 | `--trajectory <id>` | print one workflow's trajectory: steps, done, attempts, retries, and whether it was clean (completed, every step first-try) |
 | `--workflow-verify <id>` | run the verifier (if any) attached to a workflow, store the pass/fail result, and exit |
+| `--workflow-verify-all` | run verifiers for all workflows with a verifier attached, report pass/fail rate, and exit |
 | `--workflow-repeats N` (`--tracker-input "…"`) | run the toy workflow N times and print `pass^k` for k=1..N (the chance all k trials succeed). Reliability of the orchestration, not answer quality — the toy workflow has no ground truth for its content |
 | `--workflow-grade <id>` | grade one workflow's final answer on a 1-5 rubric with `JUDGE_MODEL`, store it, and show it as a chip on `#/workflows`. Quality, not groundedness: the workflow does not keep the chunks it retrieved |
+| `--workflow-grade-rubric v1|v2` | with `--workflow-grade`: rubric variant (v1 = single dimension, v2 = multi-dimensional: accuracy, completeness, clarity) |
+| `--workflow-grade-all` | with `--workflow-grade-rubric`: grade all ungraded workflows on the given rubric and exit |
 | `--export-routing-data PATH` | write every `route_decisions` row as JSONL to PATH (labels and model names only, no prompts) for training the learned router (`ml/train_router.py`); exits after writing |
+| `--export-evals PATH` | write completed eval runs as Promptfoo-compatible JSONL to PATH and exit |
+| `--import-promptfoo PATH` | import a Promptfoo test file (JSON or YAML) into golden JSONL and exit |
+| `--import-promptfoo-out PATH` | output path for `--import-promptfoo` (default `evals/golden/promptfoo_import.jsonl`) |
 | `--advise` | print the static model advisor report (Track K: per-model size/VRAM fit, presence, co-residency verdict) and exit |
+| `--generate-capture-key` | print a new CAPTURE_KEY (base64 32-byte AES-256 key) for opt-in prompt/answer capture and exit |
 | `--draft-golden` → review → `--freeze-golden` | build a golden set (`--golden-version vN`): LLM drafts, human reviews, validator rejects unscorable answers, hash frozen |
 | `--score` / `--drift` / `--schedule-evals 24h` | run the faithfulness suite, print the drift report, or loop it (`--golden-version vN`, `--golden path`; `--drift-golden vN` picks the version the report and console show); each pair is stored as it is judged and an interrupted suite resumes on the next run, so a judge that dies at pair 66 does not cost the first 66; the suite line also reports `misses`, `refuted`, `no-claims` and `unsolvable` — the share of the set no router could rescue |
 | `--score-model NAME` | with `--score`: generate each answer with MODEL (temperature 0, 256 tokens) instead of scoring frozen answers; tags the run for Track L model comparison |
@@ -140,12 +147,61 @@ No Python package, no transitive dependency tree: the gateway installs as one st
 with one direct dependency (`pgx`). That is deliberate, and it is the part of this project
 that a supply-chain compromise cannot reach through a dependency.
 
+## Install
+
+**One command (Linux/macOS):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AgentOps/tower/main/install.sh | sh
+```
+
+**Homebrew (macOS/Linux):**
+
+```sh
+brew install AgentOps/tap/tower
+```
+
+**Windows (winget):**
+
+```powershell
+winget install AgentOps.Tower
+```
+
+**Docker:**
+
+```sh
+docker pull ghcr.io/agentops/tower:latest
+docker run -p 8080:8080 ghcr.io/agentops/tower:latest
+```
+
+**From source:**
+
+```sh
+git clone https://github.com/AgentOps/tower
+cd tower
+go build -o tower .
+./tower --migrate
+./tower
+```
+
 ## Evals, in one page
 
 What the suite measures, the judge's own measured accuracy, how an interrupted run resumes,
 and the **current v3 baseline** (2026-11-17: faithfulness 0.914, unsolvable 8/72, judge
 `phi4-mini:3.8b`) live in [`docs/EVALS.md`](docs/EVALS.md). The number is a baseline to
 improve, not a claim of quality — the page says why in the same breath.
+
+## Migration guides
+
+Moving from another gateway or proxy? These guides map common configs to Tower env vars, endpoints, and operational checks:
+
+- [LiteLLM → Tower](docs/migrations/litellm.md) — OpenAI-compatible gateway migration, config/env mapping, sovereignty/evals differences.
+- [TensorZero → Tower](docs/migrations/tensorzero.md) — gateway/observability mapping, eval workflow differences, function/variant gaps.
+- [Helicone → Tower](docs/migrations/helicone.md) — proxy/observability migration, capture/OTLP options, parallel cutover.
+
+## Recipes
+
+- [Open WebUI + Tower](docs/open-webui.md) — run Open WebUI against Tower's OpenAI-compatible API with Docker Compose, API keys, spend budgets, sovereignty, and optional capture.
 
 ## Layout
 
@@ -161,7 +217,7 @@ migrations/  0001..0015 (applied once each, recorded in schema_migrations)
 corpus/      17 short docs describing this system — the RAG target; golden sets in evals/golden/
 load-tests/  router.js (k6: 50 RPS on /health, p99 gate)
 lessons/     33 plain-language HTML lessons on this repo — open lessons/index.html
-docs/        MARKET.md (market study + roadmap) · RULES.md (engineering rules) · API.md · VRAM.md · adr/ (13 decision records) · tower-design-system.html (the console design system, live against console/static/tower.css) · tower-enhancements.html (20 worked UI/UX enhancements with demos)
+docs/        MARKET.md (market study + roadmap) · RULES.md (engineering rules) · API.md · VRAM.md · adr/ (13 decision records) · migrations/ (LiteLLM, TensorZero, Helicone guides) · tower-design-system.html (the console design system, live against console/static/tower.css) · tower-enhancements.html (20 worked UI/UX enhancements with demos)
 policy/      executable policies: tests that fail the build when a rule in docs/RULES.md is broken
 AGENTS.md    what a coding agent must read first (rules, the Tower design system, the traps). OpenCode/Codex read it natively;
              per-tool pointers to it (CLAUDE.md, GEMINI.md, …) are local and git-ignored; .github/copilot-instructions.md is tracked
@@ -177,7 +233,7 @@ Before every commit, run the gate (Track O — the same script CI runs):
 bash scripts/verify.sh   # gofmt, vet, tests, build, policy, diff stat
 ```
 
-Windows without bash: run the same five commands by hand (`gofmt -l .`, `go vet ./...`, `go test -count=1 ./...`, `go build ./...`, `go test -count=1 ./policy/`). CI adds `-race` via `VERIFY_RACE=1` (needs cgo).
+Windows without bash: run the same five commands by hand (`gofmt -l .`, `go vet ./...`, `go test -count=1 ./...`, `go build ./...`, `go test -count=1 ./policy/`). CI adds `-race` via `VERIFY_RACE=1` (needs cgo); on Windows, run `powershell -File scripts/test-race-docker.ps1` (Docker + cgo Linux).
 
 - **One module, one binary** — every mode is a flag; packages reach Postgres through tiny interfaces and never import the driver. (ADR-0001)
 - **pgvector, not a vector DB** — one Postgres for workflows, spans, evals *and* vectors; HNSW `m=16, ef_construction=128`. (ADR-0004)

@@ -58,6 +58,14 @@ func (m *memStore) GPUSamples(ctx context.Context, since time.Time, limit int) (
 	return m.gpuHist, nil
 }
 
+func (m *memStore) TryEvalLock(ctx context.Context) (bool, error) {
+	return true, nil
+}
+
+func (m *memStore) ReleaseEvalLock(ctx context.Context) error {
+	return nil
+}
+
 func (m *memStore) MetricSeries(ctx context.Context, since, until time.Time, step time.Duration) ([]SeriesPoint, error) {
 	if m.err != nil {
 		return nil, m.err

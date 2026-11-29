@@ -190,7 +190,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			s.writeAnthropicChatError(w, err, traceID)
 			return
 		}
-		s.chargeKey(key, out.Usage)
+		s.chargeKey(key, out.Usage, out.Model)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(anthropicBody(traceID, out))
 		return
@@ -246,7 +246,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if !started {
 		start(out.Model)
 	}
-	s.chargeKey(key, out.Usage)
+	s.chargeKey(key, out.Usage, out.Model)
 	writeAnthropicSSE(w, "content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
 	writeAnthropicSSE(w, "message_delta", map[string]any{
 		"type":  "message_delta",

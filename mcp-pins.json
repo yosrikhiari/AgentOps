@@ -1,0 +1,22 @@
+[
+  {
+    "name": "list_models",
+    "hash": "b9ce819dd984a8ac717c524a6e80a321562b307d18bff60d6084c05bf2ae6504"
+  },
+  {
+    "name": "get_stats",
+    "hash": "b9f0b9b55d9650e15e33b2b175e297b1e1482e7c24258a5bb21566f71dee05f2"
+  },
+  {
+    "name": "route_test_request",
+    "hash": "4e3b65fbe371c258956833076d11735877a7fdf6aa80e638b448f6abf1c182ee"
+  },
+  {
+    "name": "inspect_trace",
+    "hash": "d3c04ecc56b7f545cafde4863e3d34426a187a0f20801319890987a5debe957e"
+  },
+  {
+    "name": "get_drift_report",
+    "hash": "55ce108374c83191b6e7bbf4a5de4168d1f75f65184c7a2f6c1b973ef04bfaf4"
+  }
+]

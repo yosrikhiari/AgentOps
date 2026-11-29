@@ -163,9 +163,14 @@ for its models directory).
 | `ROUTER_CLASSIFIER_MODEL` | `FAST_MODEL` | Ollama model used when `ROUTER_POLICY=learned` (a small model such as `qwen2.5:3b-instruct` or `phi4-mini`) |
 | `ROUTER_CLASSIFIER_TIMEOUT` | `10s` | per-request budget for the LLM classifier (clamped ≥1s); cold model loads on a 4 GB card can take several seconds |
 | `ROUTER_WEIGHTS` | *(empty)* | path to a JSON weights file produced by `ml/train_router.py` (see `--export-routing-data`). When set, the gateway uses a sub-millisecond learned classifier instead of the heuristic or the LLM classifier. Falls back to the heuristic if the file is missing or unreadable |
+| `ADDR` | `127.0.0.1:8080` | listen address. Loopback by default |
 | `METRICS_TOKEN` | *(empty)* | bearer token for `/metrics`; when empty, metrics are loopback-only |
 | `REQUEST_TIMEOUT` | `300s` | per-request deadline, also the shutdown drain budget |
-| `ADDR` | `127.0.0.1:8080` | listen address. Loopback by default |
+| `CAPTURE_KEY` | *(empty)* | base64-encoded 32-byte AES-256 key for opt-in prompt/answer capture; when empty, capture is disabled. Generate with `tower --generate-capture-key` |
+| `SHADOW_SAMPLE_RATE` | `0` | fraction (0-1) of quality-tier requests shadow-tested on the fast model in the background; 0 disables sampling |
+| `SHADOW_JUDGE_MODEL` | `FAST_MODEL` | model used to grade shadow fast vs. quality answers (rubric v2) |
+| `SHADOW_JUDGE_URL` | `OLLAMA_URL` | Ollama base URL for the shadow judge model |
+| `SHADOW_AUTOPROMOTE` | `false` | when `true`, auto-routed quality-tier requests for a task type with a passing shadow promotion decision (n >= 100, Welch p < 0.05, fast mean >= quality mean) are routed to the fast tier; explicit `model=quality` requests and sensitive requests are never auto-promoted |
 | `CONSOLE_REMOTE` | `false` | the console (pages, conversations, workflows, eval runs) answers loopback clients only. `true` allows any client — required when the console is reached through a container port mapping or a reverse proxy. The console is where prompts are readable and GPU work is started, so this is an explicit act |
 | `CONSOLE_TOKEN` | *(empty)* | bearer token for console routes when `CONSOLE_REMOTE=true`; when empty, no token required |
 | `POSTGRES_DSN` | built from `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_DB` (defaults `tower` / `tower` / `localhost` / `5432` / `tower`, the same ones `docker-compose.yml` uses) | spans, traces, evals, workflows, api keys |
@@ -265,5 +270,10 @@ The web UI is served by the same binary from embedded files — no build step, n
 | `GET /v1/workflows?limit=20` | workflows newest first with their steps (`seq, name, status, attempts, output_snippet`) |
 | `POST /v1/workflows` `{"input":"…"}` | starts the toy Researcher → Drafter → Reviewer workflow → `202 {id}` |
 | `POST /v1/workflows/{id}/resume` | re-runs the same id (done steps skipped) → `202`; unknown id → `404 workflow_not_found`; already done → `502 workflow_failed` |
+| `GET /v1/spend` | per-key spend: `{keys:[{id, name, tokens_used, spend_usd, spend_month_usd, monthly_budget_usd, capture_enabled, capture_retention_days}]}`; `spend_month_usd` counts the current calendar month and resets when `AddSpend` sees a new month |
+| `POST /v1/spend/budget` `{"key_id":1,"monthly_budget_usd":25}` | sets a key's monthly USD cap (0 = unlimited) → `{key_id, monthly_budget_usd}`; a negative cap is `400 bad_request`, unknown key `404 not_found` |
+| `GET /v1/captures?key_id=1&limit=100` | decrypted opt-in prompt/answer pairs (`{captures:[{id, key_id, trace_id, model, prompt, answer, created_at, expires_at}]}`), newest first, expired rows excluded; only rows written while `CAPTURE_KEY` was configured can be read, otherwise `502 capture_unavailable` |
+| `POST /v1/captures/config` `{"key_id":1,"enabled":true,"retention_days":30}` | toggles opt-in capture for one key → `{key_id, capture_enabled, retention_days}`; `retention_days` is clamped to 1–3650 (default 30), unknown key `404 not_found` |
+| `GET /v1/shadow` | shadow auto-promotion evidence: `{enabled, sample_rate, total, by_task_type:[{task_type,n,fast_mean,quality_mean,delta,p_value,fast_p50_ms,quality_p50_ms,promote,reason}], recent:[...]}`. No prompt/answer text is stored; promotion is a read-time decision (n >= 100, Welch p < 0.05, fast mean >= quality mean); applied to auto-routed non-sensitive requests when `SHADOW_AUTOPROMOTE=true` |
 
-Store failures on any of these return `502 store_unavailable` in the one error shape; the UI shows an inline error with a Retry button and keeps whatever you were typing. `GET /v1/gpu` is the deliberate exception: its live half is measured in-process, so a dead store costs it the history, not the page.
+Store failures on any of these return `502 store_unavailable` in the one error shape; the UI shows an inline error with a Retry button and keeps whatever you were typing. `GET /v1/gpu` is the deliberate exception: its live half is measured in-process, so a dead store costs it the history, not the page. `GET /v1/captures` is likewise special: it is served by the console, which is local-only unless `CONSOLE_REMOTE` is set, because it returns plaintext prompts — see `docs/PRIVACY.md`.

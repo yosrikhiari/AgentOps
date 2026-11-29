@@ -136,7 +136,24 @@ type Server struct {
 	// Keys enables API-key auth when non-nil; RequireKey rejects anonymous requests.
 	Keys       KeyStore
 	RequireKey bool
-	Limiter    *RateLimiter
+	// Captures, when set, stores opt-in encrypted prompt/answer pairs for keys
+	// with capture_enabled. Nil disables capture entirely.
+	Captures CaptureStore
+	// ShadowStore records shadow-test auto-promotion evidence. When ShadowRate>0
+	// and both ShadowStore and ShadowCompleter are set, a sampled share of
+	// quality-tier completions also runs on the fast model in the background;
+	// both answers are graded with the same rubric and the result is stored.
+	// No prompt or answer text is stored.
+	ShadowStore       ShadowStore
+	ShadowRate        float64
+	ShadowCompleter   interface{ Complete(string) (string, error) }
+	ShadowAutopromote bool
+	shadowSem         chan struct{}
+	shadowOnce        sync.Once
+	shadowPromoMu     sync.RWMutex
+	shadowPromoAt     time.Time
+	shadowPromo       map[string]bool // task_type -> promote
+	Limiter           *RateLimiter
 	// Prober, when set, answers /v1/models health and lets the router skip backends that
 	// the last probe found down.
 	Prober *HealthProber
@@ -441,6 +458,12 @@ func (s *Server) authenticateWith(w http.ResponseWriter, r *http.Request, traceI
 			fmt.Sprintf("token budget exhausted (%d/%d)", key.TokensUsed, key.BudgetTokens), traceID)
 		return nil, false
 	}
+	if key.MonthlyBudgetUSD > 0 && key.SpendMonthUSD >= key.MonthlyBudgetUSD {
+		s.Metrics.ObserveKey(key.Name, true)
+		fail(w, http.StatusForbidden, "budget_exceeded",
+			fmt.Sprintf("monthly spend budget exhausted ($%.4f/$%.4f)", key.SpendMonthUSD, key.MonthlyBudgetUSD), traceID)
+		return nil, false
+	}
 	if ok, wait := s.Limiter.Allow(key.ID, key.RPM); !ok {
 		s.Metrics.ObserveKey(key.Name, true)
 		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
@@ -500,6 +523,29 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if req.AgentRole != "" {
 		w.Header().Set("X-Agent-Role", req.AgentRole)
 	}
+	// Sovereignty policy check: audit PII detection and data policy.
+	// If the policy blocks cloud routing, force sensitive=true so the router's
+	// fail-closed logic only considers local candidates.
+	if key != nil {
+		policy := DataPolicy(key.DataPolicy)
+		if policy == "" {
+			policy = PolicyCloudOK
+		}
+		var promptText string
+		for _, m := range req.Messages {
+			promptText += m.Content + " "
+		}
+		if promptText == "" {
+			promptText = req.Prompt
+		}
+		sp := NewSovereigntyPolicy()
+		if err := sp.Check(promptText, policy); err != nil {
+			// Policy blocks cloud routing: force sensitive so the router
+			// only considers local candidates.
+			req.Sensitive = true
+			log.Printf("sovereignty: key %d blocked cloud routing: %v", key.ID, err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.RequestTimeout)
 	defer cancel()
 
@@ -509,7 +555,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			s.writeChatError(w, err, traceID)
 			return
 		}
-		s.chargeKey(key, out.Usage)
+		s.chargeAfter(key, out, req, traceID)
+		s.maybeShadow(req, out, traceID, 0)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(out)
 		return
@@ -616,7 +663,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	mu.Unlock()
-	s.chargeKey(key, out.Usage)
+	s.chargeAfter(key, out, req, traceID)
+	s.maybeShadow(req, out, traceID, 0)
 }
 
 func writeSSE(w http.ResponseWriter, v any) {
@@ -654,27 +702,76 @@ func (s *Server) writeChatError(w http.ResponseWriter, err error, traceID string
 
 // chargeJob is one queued usage update for the charge worker.
 type chargeJob struct {
-	key    *APIKey
-	tokens int64
+	key              *APIKey
+	tokens           int64
+	model            string
+	promptTokens     int
+	completionTokens int
+	traceID          string
+	// capture carries the plaintext prompt/answer for keys that opted in. It is
+	// encrypted by the store before it touches the database.
+	capture bool
+	prompt  string
+	answer  string
 }
 
 // chargeKey records usage off the request path; a lost update costs at most one
 // request of budget precision. A single worker drains the queue so a chat never
 // waits on the database and never spawns a goroutine per request (audit §5.3).
-func (s *Server) chargeKey(key *APIKey, u Usage) {
-	if key == nil || s.Keys == nil {
+func (s *Server) chargeKey(key *APIKey, u Usage, model string) {
+	s.enqueueCharge(chargeJob{key: key, tokens: int64(u.TotalTokens), model: model, promptTokens: u.PromptTokens, completionTokens: u.CompletionTokens})
+}
+
+// chargeAfter records usage and, when the key opted in, the encrypted
+// prompt/answer pair. It stays on the same off-request-path worker.
+func (s *Server) chargeAfter(key *APIKey, out ChatResponse, req ChatRequest, traceID string) {
+	if key == nil {
 		return
 	}
-	s.Metrics.ObserveKey(key.Name, false)
+	if key.CaptureEnabled && s.Captures != nil && captureKey() != nil {
+		s.enqueueCharge(chargeJob{
+			key: key, tokens: int64(out.Usage.TotalTokens), model: out.Model,
+			promptTokens: out.Usage.PromptTokens, completionTokens: out.Usage.CompletionTokens,
+			traceID: traceID, capture: true, prompt: capturePrompt(req), answer: out.Text,
+		})
+		return
+	}
+	s.chargeKey(key, out.Usage, out.Model)
+}
+
+// capturePrompt renders the request the way the model saw it: role-prefixed
+// turns when the caller sent messages, otherwise the single prompt.
+func capturePrompt(req ChatRequest) string {
+	var b strings.Builder
+	for _, m := range req.Messages {
+		if m.Content == "" {
+			continue
+		}
+		b.WriteString(m.Role)
+		b.WriteString(": ")
+		b.WriteString(m.Content)
+		b.WriteString("\n")
+	}
+	if req.Prompt != "" {
+		b.WriteString(req.Prompt)
+	}
+	return b.String()
+}
+
+func (s *Server) enqueueCharge(job chargeJob) {
+	if job.key == nil || s.Keys == nil {
+		return
+	}
+	s.Metrics.ObserveKey(job.key.Name, false)
 	s.chargeOnce.Do(func() {
 		s.chargeCh = make(chan chargeJob, 1024)
 		go s.chargeLoop()
 	})
 	select {
-	case s.chargeCh <- chargeJob{key: key, tokens: int64(u.TotalTokens)}:
+	case s.chargeCh <- job:
 	default:
 		s.chargeDropped.Add(1)
-		log.Printf("api key %q: usage queue full, dropped (total dropped=%d)", key.Name, s.chargeDropped.Load())
+		log.Printf("api key %q: usage queue full, dropped (total dropped=%d)", job.key.Name, s.chargeDropped.Load())
 	}
 }
 
@@ -688,6 +785,25 @@ func (s *Server) chargeLoop() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := s.Keys.AddUsage(ctx, job.key.ID, job.tokens); err != nil {
 			log.Printf("api key %q: usage not recorded: %v", job.key.Name, err)
+		}
+		// Track spend in USD.
+		spend := SpendFor(job.model, job.promptTokens, job.completionTokens, DefaultPrices())
+		if spend > 0 {
+			if err := s.Keys.AddSpend(ctx, job.key.ID, spend); err != nil {
+				log.Printf("api key %q: spend not recorded: %v", job.key.Name, err)
+			}
+		}
+		if job.capture && s.Captures != nil {
+			days := job.key.CaptureRetentionDays
+			if days <= 0 {
+				days = 30
+			}
+			if err := s.Captures.Save(ctx, Capture{
+				KeyID: job.key.ID, TraceID: job.traceID, Model: job.model,
+				Prompt: job.prompt, Answer: job.answer,
+			}, days); err != nil {
+				log.Printf("api key %q: capture not stored: %v", job.key.Name, err)
+			}
 		}
 		cancel()
 	}
@@ -754,9 +870,17 @@ func (s *Server) completeWithTrace(ctx context.Context, traceID string, req Chat
 		}
 		return ChatResponse{TraceID: traceID}, err
 	}
+	sig := Analyse(prompt)
+	if s.ShadowAutopromote && !sensitive && route.Tier == "quality" && (req.Model == "" || req.Model == "auto") {
+		if s.shadowPromoted(string(sig.Intent)) {
+			if promoted, perr := PlanWithPolicy("fast", msgs, sensitive, present, s.RouterPolicy, s.Classifier); perr == nil && len(promoted.Candidates) > 0 {
+				promoted.Reason = "shadow-promoted:" + string(sig.Intent)
+				route = promoted
+			}
+		}
+	}
 	decideSpan, genSpan, respondSpan := newTraceID(), newTraceID(), newTraceID()
 	start := time.Now()
-	sig := Analyse(prompt)
 	names := make([]string, 0, len(route.Candidates))
 	for _, c := range route.Candidates {
 		names = append(names, c.Backend.Name()+"/"+c.Model)

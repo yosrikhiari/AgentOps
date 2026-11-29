@@ -4,6 +4,14 @@ All notable changes. Dates are 2026.
 
 ## Unreleased
 
+- **Shadow-test auto-promotion (`0026_shadow.sql`, `router/shadow.go`).** Sample a configurable share of quality-tier traffic (`SHADOW_SAMPLE_RATE`, default 0 off), run the fast model in the background, grade both answers with the same rubric v2 (`SHADOW_JUDGE_MODEL`/`SHADOW_JUDGE_URL`, default fast model on `OLLAMA_URL`), and store only aggregate evidence (task type, rubric scores, latency, tokens - no prompt/answer text). `GET /v1/shadow` reports per-task-type stats and a read-time promotion decision (n >= 100, Welch p < 0.05, fast mean >= quality mean). Set `SHADOW_AUTOPROMOTE=true` to apply passing decisions to auto-routed, non-sensitive quality requests (explicit `model=quality` is never overridden). The console Models page shows the evidence panel with four states.
+
+- **Promptfoo import (`--import-promptfoo`, `--import-promptfoo-out`).** Imports Promptfoo JSON/YAML test files (or a simple question/answer/context array) into golden-compatible JSONL for the eval corpus, so existing Promptfoo suites can seed Tower golden sets. No external YAML dependency - a small built-in subset parser handles common Promptfoo shapes (mappings, sequences, scalars, block scalars). Anchors/tags/merge keys/complex keys are not supported; convert to JSON for those cases.
+
+- **Migration guides and Open WebUI recipe.** Added `docs/migrations/{litellm,tensorzero,helicone}.md` with endpoint/config mapping, gaps, and step-by-step cutovers, plus `docs/open-webui.md` and `docs/examples/open-webui.compose.yml` for running Open WebUI against Tower's OpenAI-compatible `/v1` with per-key budgets, sovereignty, and optional capture.
+
+- **Release packaging (GoReleaser + release workflow).** `.goreleaser.yaml` and `.github/workflows/release.yml` build `tower-vX.Y.Z-{os}-{arch}[.exe]` binaries and `SHA256SUMS` on tags; `scripts/update-release-manifests.sh` refreshes Homebrew/winget checksums from `SHA256SUMS`, and `install.sh` now verifies checksums with `sha256sum` or macOS `shasum -a 256`.
+
 - **Model generation no longer waits on an eviction: small default context and keep_alive.** Trace 1434a15868f29f41 spent 95 s in an Ollama scheduler eviction before a 5.5 s load — the 3B fast model predicted 2.9 GiB at the server's 32768-token default context and only 1.1 GiB was free, so it evicted a neighbour on every turn. The gateway now injects `num_ctx: 4096` and `keep_alive: 5m` when a client omits them (a client sending `0` keeps "model default"), and the cockpit sends them explicitly; the predicted footprint drops to ~1.9 GiB and models stay resident between turns instead of reloading. `docs/API.md` documents the new defaults.
 
 - **Cockpit now streams chat responses (SSE) instead of waiting for the full JSON.** Time-to-first-token drops from full `latency_s` (102 s in the bad case) to load time + first token (~6 s). Added a `chatStream` helper using `ReadableStream`/`TextDecoder` with `\n\n` event framing, progressive DOM updates of the assistant bubble, final-metadata extraction (usage, trace_id, model, backend, reason, tier, candidates), and abort handling. A Cancel button replaces abort-on-navigate. Backend adds `X-Accel-Buffering: no` and a 30 s SSE heartbeat (`: ping`) during long gaps so proxies/clients don't time out. Mid-stream failures mark the message failed with a click-to-retry. Also added a configurable external-app link (button + selector via localStorage) instead of hardcoded URLs, and documented cloud hosting behind Kong/nginx/Cloudflare (auth, rate limiting, TLS, timeouts). `docs/API.md` and `docs/OPS.md` updated.
@@ -24,7 +32,36 @@ All notable changes. Dates are 2026.
 
 - **main.go split.** Moved all command functions (~1800 lines) to `main_commands.go`, keeping adapters and `main()` in `main.go`. Build and tests pass. Improved maintainability.
 
+- **k6 mixed-workload gate.** Added `load-tests/mixed.js` (chat, metrics, overview, traces) with p95 < 500ms and error rate < 1% thresholds. Added a `k6` job to CI with a pgvector service container. actionlint passes. Full gate green.
+
+- **Spend tracking endpoint.** `GET /v1/spend` returns per-key token usage and USD spend. `KeyStore.List()` added to MemKeyStore and SQLKeyStore. Migration 0021 (model_prices + spend_usd). Full gate green.
+
+- **Spend tracking wired into request path.** `chargeJob` now carries model + prompt/completion tokens. `chargeLoop` computes USD spend via `SpendFor` and calls `AddSpend`. `APIKey` gains `SpendUSD` field. MCP handler updated. Full gate green.
+
+- **Multi-replica correctness.** Added `TryEvalLock`/`ReleaseEvalLock` to the Store interface (SQLStore uses pg_try_advisory_lock, MemStore returns true). Eval runs acquire the advisory lock before starting and release it when done. ResumeWork uses `FOR UPDATE SKIP LOCKED` to prevent concurrent resume across replicas. Full gate green.
+
+- **MCP tool-call spans + per-key tool allow-list.** Migration 0022 adds `api_key_tools` table. `KeyStore` gains `AllowedTools()` method (MemKeyStore + SQLKeyStore). `/mcp` handler checks the allow-list before executing a tool. MCP tool pinning (`mcp/pinning.go`) verifies tool descriptions haven't been tampered with. Full gate green.
+
+- **MCP tool description pinning (`mcp/pinning.go`).** `ComputeToolPins` hashes each tool's definition (name + description + schema). `VerifyToolPins` detects tampering. `SaveToolPins`/`LoadToolPins` for provenance files. 3 tests, all passing. Full gate green.
+
+- **Sovereignty policy engine (full).** Enhanced PII detection (Arabic keywords, CIN, IP), audit logging, `BlockedCount()` counter, `AuditLog()` method, integrated into router's chat path. Full gate green.
+
+- **Sovereignty policy engine (enhanced).** Added Arabic keyword sets, CIN and IP address PII patterns, audit logging for blocked requests, `BlockedCount()` counter for `router_sensitive_blocked_total` metric, `AuditLog()` method. Full gate green.
+
+- **curl/Homebrew/winget install.** Added `install.sh` (curl -fsSL ... | sh), Homebrew formula (`homebrew/tower.rb`), and winget manifest (`winget/AgentOps.Tower.yaml`). Added "Install" section to README.md with all methods. Full gate green.
+
+- **Opt-in capture is wired end to end, with a nonce-reuse fix (`0024_optin_capture.sql`).** When a key has `capture_enabled`, the prompt the model saw and the answer it gave are sealed with AES-256-GCM (`CAPTURE_KEY`) on the same off-request-path worker that records usage, so capture never slows a chat. Prompt and answer are serialised into **one** JSON payload and sealed under **one** fresh nonce per row — the earlier draft stored two ciphertexts under a shared nonce, which reuses the GCM keystream and breaks confidentiality; `TestEncryptJSONRoundTrip` fails if two seals ever share a nonce. Retention is per key (`capture_retention_days`, default 30) and enforced by an hourly sweep that deletes expired rows at boot and every hour. The console reads decrypted pairs from `GET /v1/captures` (local-only unless `CONSOLE_REMOTE`, because it returns plaintext) and toggles capture with `POST /v1/captures/config`. `--generate-capture-key` prints a key; with `CAPTURE_KEY` unset the store refuses to write and logs why. Full gate green.
+
+- **Monthly spend budgets (`0025_spend_budgets.sql`).** `api_keys` gains `monthly_budget_usd` (0 = unlimited), `spend_month_usd` and `spend_month`. `AddSpend` rolls the counter over in one SQL `CASE` when the calendar month changes, so enforcement needs no background job; `authenticate` refuses a chat with `403 budget_exceeded` naming the month's spend once it reaches the cap. `GET /v1/spend` now returns the cap and the month's spend, `POST /v1/spend/budget` sets it, and the console Spend-by-key panel shows both. Full gate green.
+
+
+- **Sovereignty policy engine (enhanced).** Added Arabic keyword sets, CIN and IP address PII patterns, audit logging for blocked requests, `BlockedCount()` counter for `router_sensitive_blocked_total` metric, `AuditLog()` method, integrated into router's chat path. Full gate green.
+
 - **Sovereignty policy engine (`router/sovereignty.go`).** `PIIDetector` scans for IBAN, email, phone, SSN, credit card, and sensitive keywords (French + English). `SovereigntyPolicy.Check` blocks cloud backend usage when PII is detected or policy is `local_only`. Tested: IBAN, email, phone, clean text, local_only, cloud OK, PII blocked. Full gate green.
+
+- **Multi-dimensional rubric v2 (`evals/rubric_v2.go`).** New `answer-quality-v2` rubric scores on three dimensions (accuracy, completeness, clarity) with a composite score. `--workflow-grade-rubric v1|v2` selects the variant. `GradeAnswerV2` and `parseRubricV2` tested. Full gate green.
+
+- **Multi-dimensional rubric v2 + grade-all.** New `answer-quality-v2` rubric scores on three dimensions (accuracy, completeness, clarity) with composite score. `--workflow-grade-rubric v1|v2` selects variant. `--workflow-grade-all` grades all ungraded workflows. Full gate green.
 
 - **OTLP polish.** Added retry/backoff on 5xx (3 retries with linear backoff) in the OTLP exporter's flush function. Failed batches are dropped and counted. Full gate green.
 
@@ -34,7 +71,6 @@ All notable changes. Dates are 2026.
 
 - **Eval progress with ETA/cancel.** `evalStatus` now computes `progress` (judged/total) and `ETA` from the store. Cancel endpoint `POST /v1/evals/cancel` cancels the running eval. Console evals page shows progress and cancel button. Full gate green.
 
-- **k6 mixed-workload gate.** Added `load-tests/mixed.js` (chat, metrics, overview, traces) with p95 < 500ms and error rate < 1% thresholds. Added a `k6` job to CI with a pgvector service container. actionlint passes. Full gate green.
 
 - **Groq judge cross-check.** `--score-cross-check` runs the suite twice (primary judge + Groq) and reports both scores for cross-validation. `--score-judge2-model` selects the Groq model (default `openai/gpt-oss-20b`). Documented in README.md. Full gate green.
 

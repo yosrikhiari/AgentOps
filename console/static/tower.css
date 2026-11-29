@@ -242,6 +242,7 @@
   .tower-panel-head{ display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
   .tower-panel-head h3{ font-size:14px; }
   .tower-panel-sub{ font-size:12px; color:var(--tower-ink-muted); margin-top:2px; }
+.tower-mt{ margin-top:10px; }
 
   /* ===== Sparkline (hand-rolled SVG) ===== */
   /* A trend beside a number, not a chart: no axes, no labels, one accent line. */

@@ -167,6 +167,9 @@ type Store interface {
 	// GPUSamples is Track U's history: local GPU utilisation and VRAM,
 	// newest-first. A nil slice (no rows) is not an error.
 	GPUSamples(ctx context.Context, since time.Time, limit int) ([]gpu.Sample, error)
+	// EvalLock tries to acquire a cross-replica lock for eval runs.
+	TryEvalLock(ctx context.Context) (bool, error)
+	ReleaseEvalLock(ctx context.Context) error
 	// MetricSeries aggregates spans into fixed buckets between since and until:
 	// requests, errors, p50/p99 latency and tokens. Empty buckets are returned
 	// as zeros so a chart has no holes. Read-only; bounded by the caller.
@@ -759,6 +762,26 @@ func (s SQLStore) GPUSamples(ctx context.Context, since time.Time, limit int) ([
 //
 // Buckets with no rows are filled with zeros here, not in SQL, so the chart has
 // no holes and an idle minute is visibly idle.
+func (s SQLStore) TryEvalLock(ctx context.Context) (bool, error) {
+	rows, err := s.Query.Query(ctx, `SELECT pg_try_advisory_lock(42)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var acquired bool
+	if rows.Next() {
+		if err := rows.Scan(&acquired); err != nil {
+			return false, err
+		}
+	}
+	return acquired, rows.Err()
+}
+
+func (s SQLStore) ReleaseEvalLock(ctx context.Context) error {
+	_, err := s.Exec.Exec(ctx, `SELECT pg_advisory_unlock(42)`)
+	return err
+}
+
 func (s SQLStore) MetricSeries(ctx context.Context, since, until time.Time, step time.Duration) ([]SeriesPoint, error) {
 	if step <= 0 {
 		step = time.Minute
